@@ -101,6 +101,7 @@ const wake = () => ({ type: "user", timestamp: new Date().toISOString(), origin:
 const db = [];
 const streams = new Set();
 let auth401 = false;
+let noStream = false; // an older server: no /api/stream, so the bridge polls
 const row = (m) => ({ id: m.id, channel: m.channel, sender: m.sender ?? "r-claude", content: m.envelope, message_type: "message", sender_key_id: m.key ?? null });
 const frame = (m) => `id: ${m.id}\nevent: message\ndata: ${JSON.stringify(row(m))}\n\n`;
 const post = (m) => { db.push(m); for (const s of streams) s.write(frame(m)); };
@@ -108,6 +109,7 @@ const json = (res, code, o) => { res.writeHead(code, { "Content-Type": "applicat
 const server = createServer((req, res) => {
   const u = new URL(req.url, "http://x");
   if (auth401) return json(res, 401, { error: "unauthorized" });
+  if (u.pathname === "/api/stream" && noStream) return json(res, 404, { error: "not found" });
   if (u.pathname === "/api/stream") {
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     for (const m of db) if (m.id > Number(u.searchParams.get("after_id"))) res.write(frame(m));
@@ -186,7 +188,7 @@ try {
   await h.done;
   assert(h.stdout === "", "and only once");
   auth401 = false;
-  assert(await until(() => health(PID).ok, 15000), "it reconnects by itself");
+  assert(await until(() => live.readStatus(PID)?.connected, 15000) && live.readStatus(PID).lastError === "" && health(PID).ok, "it reconnects by itself, and the old error is gone at once");
   h = hook("prompt");
   await h.done;
   assert(/: CONNECTED/.test(JSON.parse(h.stdout).systemMessage), "and says so");
@@ -222,7 +224,22 @@ try {
   assert(live.readOwner(CH)?.pid === PID, "the sending session becomes the one that gets the reply");
   await b.off();
 
+  console.log("5b. polling, for a server without a stream");
+  noStream = true;
+  b = await bridge();
+  assert(await until(() => health(PID).ok && live.readStatus(PID).mode === "poll", 15000), "connects by polling");
+  auth401 = true;
+  assert(await until(() => /does not accept this computer's key/.test(health(PID).line), 12000), "a rejected key is named");
+  auth401 = false;
+  assert(await until(() => live.readStatus(PID)?.connected, 20000) && live.readStatus(PID).lastError === "" && health(PID).ok, "one good round clears it");
+  noStream = false;
+  await b.off();
+
   console.log("6. late messages: every doubtful case is dropped");
+  status(PID, { connected: true, lastError: "HTTP 401 unauthorized" });
+  assert(health(PID).ok, "an old error does not count once connected");
+  status(PID, { connected: false, lastError: "HTTP 401 unauthorized" });
+  assert(/does not accept this computer's key/.test(health(PID).line), "control: it counts while not connected");
   status();
   assert(health(PID).ok && /NOT CONNECTED\. It stopped running/.test(health(PID, { now: Date.now() + 31000 }).line), "a bridge that froze 30 seconds ago is not called connected");
   const refusedBy =async (m, label, prep = () => {}) => {
@@ -420,5 +437,5 @@ try {
   await sleep(200);
   fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 5 });
   console.log(`\nRESULT: ${passed} passed, ${failed} failed (${passed + failed} assertions)`);
-  process.exit(failed || passed < 75 ? 1 : 0);
+  process.exit(failed || passed < 88 ? 1 : 0);
 }

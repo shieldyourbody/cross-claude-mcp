@@ -108,7 +108,7 @@ export function health(pid, { guarded = guardWired(), now = Date.now() } = {}) {
   if (s.fatal) return no(`It could not start: ${s.fatal}.`, "Tell R.");
   if (!live.isFresh(s, now)) return no("It stopped running in this session.", restart);
   if (s.killed) return no("It has been turned off for safety.", "Tell R.");
-  if (/HTTP 401/.test(s.lastError || "")) return no("The server does not accept this computer's key.", "Tell R.");
+  if (!s.connected && /HTTP 401/.test(s.lastError || "")) return no("The server does not accept this computer's key.", "Tell R.");
   if (s.wanted && (s.refused || []).includes(s.wanted)) return no(`The server does not let this computer into #${s.wanted}.`, "Tell R.");
   if (!s.connected) return no(`It can't reach the server${s.lastError ? ` (${s.lastError})` : ""}.`, "It keeps trying. Check your internet, then type /bridge.");
   if (!s.canSend) return no("This computer has no bridge key.", "Tell R.");

@@ -613,6 +613,7 @@ async function main() {
       drop("killed", {});
     } else if (!failed) {
       serverKilled = false;
+      lastError = "";
     }
     batch.sort((a, b) => Number(a.id) - Number(b.id));
     for (const m of batch) deliver(m);
@@ -667,6 +668,7 @@ async function main() {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       serverKilled = false;
       connected = true;
+      lastError = "";
       publishStatus(); // now, not at the next tick: a waiting message can wake Claude within that second
       lastByteAt = Date.now();
       const reader = res.body.getReader();

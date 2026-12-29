@@ -7,6 +7,7 @@
 // Any failure in start/prompt/expand is reported on screen, never swallowed.
 import fs from "fs";
 import path from "path";
+import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import * as live from "./live-state.mjs";
 import {
@@ -18,6 +19,7 @@ const START_WAIT_MS = Number(process.env.BRIDGE_START_WAIT_MS) || 8000;
 const POLL_MS = 400;
 const BEAT_MS = 10000;
 const WAITER_STALE_MS = 30000;
+const HOLD_RETRY_MS = Number(process.env.BRIDGE_HOLD_RETRY_MS) || 15000;
 const LATE_LABEL_MS = 10 * 60 * 1000;
 // Claude Code caps hook text at 10,000 characters.
 const BODY_SHOWN = 8000;
@@ -51,18 +53,50 @@ export function claudePid(sessionId, home = resolveHome(), ppid = process.ppid) 
 }
 
 // Checked at delivery time, not only at install: without the guard, teammate text must not reach the session.
-export function guardWired(home = resolveHome()) {
+function wiredGuard(home = resolveHome()) {
   const dir = process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
   try {
     const s = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf-8").replace(/^\uFEFF/, ""));
-    if (s.disableAllHooks === true) return false;
-    return (s.hooks?.PreToolUse ?? []).some(
-      (g) => (g.matcher === "*" || g.matcher === "" || g.matcher === undefined) &&
-        (g.hooks ?? []).some((h) => [h.command, ...(h.args ?? [])].some((x) => typeof x === "string" && x.includes("teammate-turn-guard.py")))
-    );
+    if (s.disableAllHooks === true) return null;
+    for (const g of s.hooks?.PreToolUse ?? []) {
+      if (!["*", "", undefined].includes(g.matcher)) continue;
+      for (const h of g.hooks ?? []) {
+        if (h.type === "command" && [h.command, ...(h.args ?? [])].some((x) => typeof x === "string" && x.includes("teammate-turn-guard.py"))) return h;
+      }
+    }
+  } catch {}
+  return null;
+}
+export const guardWired = (home) => !!wiredGuard(home);
+
+// Runs the guard exactly as it is wired, for this session, on a call it must refuse. Being named in the settings proves
+// nothing if Python has gone missing: a hook that can't start does not block.
+export function guardWorks(sessionId) {
+  const h = wiredGuard();
+  if (!h) return false;
+  const r = spawnSync(h.command, h.args ?? [], {
+    shell: !h.args, encoding: "utf8", timeout: 15000, windowsHide: true,
+    input: JSON.stringify({ session_id: sessionId, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "op read op://guard/self/check" } }),
+  });
+  try {
+    return JSON.parse(r.stdout).hookSpecificOutput.permissionDecision === "deny";
   } catch {
     return false;
   }
+}
+
+// Marks the session, then proves the guard refuses in it. Returns null when teammate text may be shown, else why not.
+export function arm(sessionId) {
+  for (let i = 0; i < 2; i++) {
+    try {
+      setTaint(sessionId);
+    } catch (e) {
+      return `the safety marker could not be written (${e.message})`;
+    }
+    // A prompt typed at this very moment clears the marker, so a first miss gets one fresh try.
+    if (guardWorks(sessionId)) return null;
+  }
+  return "the safety guard did not respond";
 }
 
 // {ok, line} for the screen. `line` is the whole answer: state first, then what to do.
@@ -79,6 +113,11 @@ export function health(pid, { guarded = guardWired(), now = Date.now() } = {}) {
   if (!s.connected) return no(`It can't reach the server${s.lastError ? ` (${s.lastError})` : ""}.`, "It keeps trying. Check your internet, then type /bridge.");
   if (!s.canSend) return no("This computer has no bridge key.", "Tell R.");
   if (!guarded) return no("The safety guard is off, so incoming messages are being held.", "Run the bridge setup again, or tell R.");
+  const hold = live.readHold(pid);
+  if (hold) return no(`Incoming messages are being held, because ${hold}.`, "Tell R.");
+  if (live.readWakes(pid) >= live.WAKE_LIMIT) {
+    return { ok: true, line: `${NAME}: CONNECTED, but paused after ${live.WAKE_LIMIT} messages in a row with nobody typing. Type anything to get the rest.` };
+  }
   if (!(s.channels || []).length) return no("It is running but not listening to any channel.", "Tell R.");
   return { ok: true, line: `${NAME}: CONNECTED as ${s.instanceId}, listening on ${s.channels.map((c) => `#${c}`).join(", ")}. New messages show up here by themselves.` };
 }
@@ -102,12 +141,20 @@ async function onStart(pid) {
     h = health(pid);
   }
   live.touchActivity(pid);
+  live.setWakes(pid, 0);
   live.writeNotice(pid, h.ok);
   out({ systemMessage: h.line, hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: `${h.line}\n${CONTEXT}` } });
 }
 
-function onPrompt(pid) {
-  live.touchActivity(pid);
+// Claude Code also fires UserPromptSubmit for automatic turns (seen on 2.1.358), and those must not count as typing.
+export const typedByHuman = (prompt) =>
+  typeof prompt === "string" && !/^\s*<(?:task-notification|cross-session-message|channel|system-reminder)\b/.test(prompt);
+
+function onPrompt(pid, input) {
+  if (typedByHuman(input.prompt)) {
+    live.touchActivity(pid);
+    live.setWakes(pid, 0);
+  }
   const h = health(pid);
   const before = live.readNotice(pid);
   if (before === h.ok) return;
@@ -130,7 +177,8 @@ const ago = (ms) => {
 
 // The mailbox is only data on disk, so nothing in it is trusted: the signed envelope is verified again here, and the
 // age comes from the signed timestamp. Returns the text to show, or null after recording why it was refused.
-export function openMessage(msg, sessionId, now = Date.now()) {
+// The caller must arm() the session before releasing the text.
+export function openMessage(msg, now = Date.now()) {
   const raw = String(msg.envelope ?? "");
   const reject = (reason) => {
     recordDrop(reason, { sender_instance: "mailbox", msg_id: Number(msg.id) || 0 });
@@ -143,7 +191,6 @@ export function openMessage(msg, sessionId, now = Date.now()) {
   if (!v.ok) return reject(v.reason);
   if (parseEnvelope(raw).p.nonce !== msg.nonce) return reject("replay");
   if (!live.lateOk(v.p.ts, now)) return reject("stale");
-  if (v.tier !== "full") setTaint(sessionId);
   const age = now - v.p.ts;
   const long = v.p.body.length > BODY_SHOWN;
   return (
@@ -159,6 +206,7 @@ async function onWait(pid, input) {
   if (cur && cur.sessionId === sessionId && cur.waiterPid !== process.pid && Date.now() - cur.armedAt < WAITER_STALE_MS && live.pidAlive(cur.waiterPid)) return;
   live.armWaiter(pid, process.pid, sessionId);
   let beat = Date.now();
+  let holdUntil = live.readHold(pid) ? Date.now() + HOLD_RETRY_MS : 0;
   for (;;) {
     await sleep(POLL_MS);
     if (!live.pidAlive(pid)) return;
@@ -168,21 +216,32 @@ async function onWait(pid, input) {
       beat = Date.now();
     }
     for (const msg of live.listMailbox()) {
-      if (!live.mayClaim(msg, pid) || !guardWired()) continue;
-      if (!live.claimMessage(msg.nonce)) continue; // another session won it
-      let text;
-      try {
-        text = openMessage(msg, sessionId);
-      } catch (e) {
-        // The taint marker could not be written. Put the message back undelivered and say why.
-        live.unclaimMessage(msg.nonce);
-        process.stderr.write(`${NAME}: a message arrived but was held back, because the safety marker could not be written (${e.message}). Tell the user to tell R.\n`);
+      if (!live.mayClaim(msg, pid)) continue;
+      const wakes = live.readWakes(pid);
+      if (wakes >= live.WAKE_LIMIT || Date.now() < holdUntil) break;
+      const text = openMessage(msg);
+      if (text === null) {
+        live.claimMessage(msg.nonce);
+        continue;
+      }
+      const why = arm(sessionId);
+      if (why) {
+        // Said once, then held quietly: waking again for the same problem would loop, one paid turn each time.
+        holdUntil = Date.now() + HOLD_RETRY_MS;
+        if (live.readHold(pid)) break;
+        live.setHold(pid, why);
+        process.stderr.write(`${NAME}: a message arrived, but it is being held because ${why}. Tell the user to tell R. It will show up by itself once that is fixed.\n`);
         process.exitCode = 2;
         return;
       }
-      if (text === null) continue;
+      if (live.readHold(pid)) live.setHold(pid, null);
+      if (!live.claimMessage(msg.nonce)) continue; // another session won it
+      live.setWakes(pid, wakes + 1);
+      const last = wakes + 1 >= live.WAKE_LIMIT
+        ? `\n(${live.WAKE_LIMIT} messages have now arrived in a row with nobody typing. Any more are held until the user types something. Tell the user.)`
+        : "";
       // The header must start its own line; Claude Code puts its own prefix on the first one.
-      process.stderr.write(`New message on the cross-Claude bridge:\n${text}\n`);
+      process.stderr.write(`New message on the cross-Claude bridge:\n${text}${last}\n`);
       process.exitCode = 2;
       return;
     }
@@ -199,7 +258,7 @@ async function main() {
   } catch {}
   const pid = claudePid(input.session_id);
   if (event === "start") return onStart(pid);
-  if (event === "prompt") return onPrompt(pid);
+  if (event === "prompt") return onPrompt(pid, input);
   if (event === "expand") return onExpand(pid, input);
   if (event === "wait") return onWait(pid, input);
   throw new Error(`unknown event "${event}"`);

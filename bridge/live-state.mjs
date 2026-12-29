@@ -3,6 +3,7 @@
 //   status-<pid>    the bridge's own state, rewritten every second
 //   waiter-<pid>    the hook process waiting to wake that session
 //   activity-<pid>  when a human last typed there        notice-<pid>  last connection state shown on screen
+//   wakes-<pid>     messages in a row, nobody typing      hold-<pid>    why messages are held, if they are
 //   owner-<channel> the session that last posted there    cursor-<channel>  last message id this computer saw
 //   mailbox/<nonce> signed envelopes not yet shown        claimed/<nonce>  taken by exactly one session
 //   seen/<nonce>    every nonce accepted, kept longer than a message can be late, so a replay is refused
@@ -89,6 +90,14 @@ export const readWaiter = (pid, env) => readLive(`waiter-${pid}.json`, env);
 export const setOwner = (channel, pid, env) => write(`owner-${safe(channel)}.json`, { pid, at: Date.now() }, env);
 export const readOwner = (channel, env) => readLive(`owner-${safe(channel)}.json`, env);
 
+// Messages delivered in a row with no human typing in between. Stops two Claudes from answering each other forever.
+export const WAKE_LIMIT = 10;
+export const readWakes = (pid, env) => Number(readLive(`wakes-${pid}.json`, env)?.n) || 0;
+export const setWakes = (pid, n, env) => write(`wakes-${pid}.json`, { n }, env);
+// Why messages are being held in this session (null = they are not). Set when first reported, so it is reported once.
+export const setHold = (pid, why, env) => write(`hold-${pid}.json`, { why }, env);
+export const readHold = (pid, env) => readLive(`hold-${pid}.json`, env)?.why ?? null;
+
 export function readCursor(channel, env) {
   const id = readLive(`cursor-${safe(channel)}.json`, env)?.id;
   return Number.isInteger(id) && id >= 0 ? id : null;
@@ -165,8 +174,6 @@ export function claimMessage(nonce, env) {
   fs.rmSync(from, { force: true });
   return true;
 }
-export const unclaimMessage = (nonce, env) =>
-  rename(path.join(liveDir(env), "claimed", `${nonce}.json`), path.join(liveDir(env), "mailbox", `${nonce}.json`));
 
 // Sessions that could show this message: bridge running, listening there, same instance, hooks working.
 const candidates = (msg, env, now) =>
@@ -202,7 +209,7 @@ export function prune(env, now = Date.now()) {
     }
   }
   for (const n of names(liveDir(env))) {
-    const m = /^(?:status|activity|waiter|notice)-(\d+)\.json$/.exec(n);
+    const m = /^(?:status|activity|waiter|notice|wakes|hold)-(\d+)\.json$/.exec(n);
     const f = path.join(liveDir(env), n);
     if (((m && !pidAlive(Number(m[1]))) || n.startsWith(".tmp-")) && old(f, DEAD_KEEP_MS)) fs.rmSync(f, { force: true });
   }

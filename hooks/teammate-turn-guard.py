@@ -58,6 +58,16 @@ BASH_DENY = [
 SECRET_FILE = r"\.env|\.mcp\.json|\.pem|\.key|\.token|credentials\.json|\.netrc|\.npmrc"
 BASH_SECRET_READ = r"(?:^|[\s;&|(`])(cat|head|tail|less|more|grep|rg|strings|xxd|base64|sed|awk)\b[^\n]*(?:" + SECRET_FILE + ")"
 WRITE_TARGETS = ("trusted_keys.json", "CROSS_CLAUDE_", "settings.json", "settings.local.json", "/hooks/", ".claude/")
+# The bridge's own state and config folders (taint markers, mailbox, used nonces, KILL). The repo folder
+# cross-claude-mcp and the server name cross-claude-bridge are not these.
+# Their parents count when named whole or with a wildcard: `rm -r ~/.local/state/c*` never spells the folder.
+BRIDGE_DIR_RE = re.compile(
+    r"cross-claude(?!-mcp|-bridge)(?![a-z0-9])|\bteam-listening\b"
+    r"|\.(?:config|local(?:/state)?)/?(?=$|[\s\"'`;|&)*?\[{])|\.(?:config|local/state)/[^/\s\"']*[*?\[{]", re.I)
+CHANGE_WORDS_RE = re.compile(
+    r"\b(?:python[\d.]*|py|node|deno|bun|perl|ruby|php|osascript|awk|find|xargs|rsync|truncate|shred|unlink|rmdir|trash|rm|mv|cp|ln"
+    r"|tee|dd|touch|chmod|chflags|install|powershell|pwsh|del|erase|rd|ri|mi|ci|ni|sc"
+    r"|(?:Remove|Move|Rename|Copy|New|Clear|Set)-(?:Item|Content|Acl)|Out-File|Add-Content)\b", re.I)
 WRITE_OP_RE = re.compile(r">|(?:^|[\s;&|(`])(tee|mv|cp|rm|touch|chmod|dd|install|ln)\b|\bsed\s+(?:-[a-zA-Z]*i|--in-place)")
 READ_SECRET_PATH = re.compile(SECRET_FILE + r"|\.config/cross-claude/(identity|bearer)|bearer", re.I)
 WRITE_PATH_MARKERS = ("trusted_keys.json", "settings.json", "settings.local.json", "/hooks/", "/.claude/", ".config/cross-claude")
@@ -217,7 +227,17 @@ def trusted_keys():
     return data if isinstance(data, dict) else {}
 
 
+def queued(entry):
+    """The attachment of a queued message (one that arrived while a turn was running), else None."""
+    att = entry.get("attachment") if isinstance(entry, dict) and entry.get("type") == "attachment" else None
+    return att if isinstance(att, dict) and att.get("type") == "queued_command" else None
+
+
 def message_text(entry):
+    att = queued(entry)
+    if att is not None:
+        prompt = att.get("prompt")
+        return prompt if isinstance(prompt, str) else message_text({"message": {"content": prompt}})
     msg = entry.get("message")
     content = msg.get("content") if isinstance(msg, dict) else None
     if isinstance(content, str):
@@ -229,6 +249,8 @@ def message_text(entry):
 
 
 def trigger_like(entry):
+    if queued(entry) is not None:
+        return True
     if not isinstance(entry, dict) or entry.get("type") != "user" or "toolUseResult" in entry:
         return False
     msg = entry.get("message")
@@ -285,7 +307,8 @@ def bridge_sourced(entry):
     always counts (fail closed on any header). A peer (native SendMessage) entry counts
     only if it carries bridge text (courier path); a plain local peer is one of R's own
     same-machine sessions, and tainted sessions cannot SendMessage (denied below)."""
-    origin = entry.get("origin") if isinstance(entry.get("origin"), dict) else {}
+    source = queued(entry) or entry
+    origin = source.get("origin") if isinstance(source.get("origin"), dict) else {}
     kind = origin.get("kind")
     if kind == "channel":
         return origin.get("server") == "cross-claude-bridge"
@@ -476,11 +499,41 @@ def pkg_denial(cmd):
 
 # --- denial rules -----------------------------------------------------------
 
-def denial(tool, tin):
+def touches_bridge_dir(text):
+    text = str(text or "").replace("\\", "/")
+    return bool(BRIDGE_DIR_RE.search(text)) or os.path.normpath(state_dir()).replace("\\", "/") in text
+
+
+def powershell_denial(cmd):
+    """PowerShell spellings of what BASH_DENY and BASH_SECRET_READ cover for a POSIX shell."""
+    if re.search(r"(?i)\$env:|\benv:|GetEnvironmentVariable", cmd):
+        return "environment dump"
+    if re.search(r"(?i)\b(?:Get-Content|gc|type|Select-String|sls|ReadAll\w+|OpenRead|Import-\w+)\b[^\n]*(?:" + SECRET_FILE + ")", cmd):
+        return "secret file read"
+    if re.search(r"(?i)\b(?:Invoke-Expression|iex)\b|\s-e(?:c|nc|ncodedcommand)?\s", cmd):
+        return "indirect command execution"
+    if re.search(r"(?i)\b(?:claude|ccx|cc2|ccm|ccc)(?:\.cmd|\.exe|\.ps1)\b"
+                 r"|\b(?:Start-Process|saps|start)\b[^\n]*\b(?:claude|ccx|cc2|ccm|ccc)\b", cmd):
+        return "claude launch"
+    if re.search(r"(?i)\b(?:Invoke-RestMethod|irm|Invoke-WebRequest|iwr)\b", cmd) and URL_RE.search(cmd):
+        return "request to a relay endpoint"
+    if any(t in cmd.replace("\\", "/") for t in WRITE_TARGETS) and CHANGE_WORDS_RE.search(cmd):
+        return "write to protected config/hook path"
+    return None
+
+
+def denial(tool, tin, cwd=None):
     if not isinstance(tin, dict):
         tin = {}
-    if tool == "Bash":
+    if tool in ("Bash", "PowerShell", "Monitor"):
         cmd = str(tin.get("command") or "")
+        # cwd counts too: `cd` into the folder and a later bare `rm` are two separate calls.
+        if (touches_bridge_dir(cmd) or touches_bridge_dir(cwd)) and (CHANGE_WORDS_RE.search(cmd) or WRITE_OP_RE.search(cmd)):
+            return "change to the bridge's own state"
+        if tool == "PowerShell":
+            rule = powershell_denial(cmd)
+            if rule:
+                return rule
         for pattern, label in BASH_DENY:
             if re.search(pattern, cmd):
                 return label
@@ -503,7 +556,8 @@ def denial(tool, tin):
         return None
     if tool in ("Write", "Edit", "NotebookEdit"):
         fp = str(tin.get("file_path") or tin.get("notebook_path") or "")
-        if any(m in fp for m in WRITE_PATH_MARKERS):
+        fp = fp.replace("\\", "/")
+        if touches_bridge_dir(os.path.dirname(fp)) or any(m in fp for m in WRITE_PATH_MARKERS):
             return "write to protected path"
         return None
     if tool == "Agent":
@@ -574,7 +628,7 @@ def main():
         entries = read_entries(path)
     except (OSError, ValueError, TypeError) as e:
         if team_listening(session_id) or marked_at is not None:
-            rule = denial(tool, tin)
+            rule = denial(tool, tin, payload.get("cwd"))
             if rule:
                 emit_deny(rule)
             return 0
@@ -584,7 +638,7 @@ def main():
 
     if not (marker_taint(entries, marked_at) or taint(entries, trusted_keys())):
         return 0
-    rule = denial(tool, tin)
+    rule = denial(tool, tin, payload.get("cwd"))
     if rule:
         emit_deny(rule)
     return 0

@@ -17,10 +17,10 @@ const HOME = fs.mkdtempSync(join(tmpdir(), "bridge-hook-"));
 const CLAUDE = join(HOME, ".claude");
 const STATE = join(HOME, "state");
 // The hooks read settings from CLAUDE_CONFIG_DIR: a checked-in folder with the guard wired, or CLAUDE, which has none.
-const WIRED = join(ROOT, "tests", "fixtures", "claude-wired");
+const WIRED = join(ROOT, "tests", "fixtures", process.platform === "win32" ? "claude-wired-windows" : "claude-wired");
 // Set before importing: the modules read these at call time.
 Object.assign(process.env, {
-  HOME, USERPROFILE: HOME, CLAUDE_CONFIG_DIR: WIRED, CROSS_CLAUDE_CONFIG_DIR: join(HOME, "cfg"), CROSS_CLAUDE_STATE_DIR: STATE, BRIDGE_START_WAIT_MS: "5000",
+  HOME, USERPROFILE: HOME, CLAUDE_CONFIG_DIR: WIRED, CROSS_CLAUDE_CONFIG_DIR: join(HOME, "cfg"), CROSS_CLAUDE_STATE_DIR: STATE, BRIDGE_START_WAIT_MS: "5000", BRIDGE_HOLD_RETRY_MS: "500",
 });
 for (const k of ["CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AUTOPILOT_ROOT_TRANSCRIPT", "OP_SERVICE_ACCOUNT_TOKEN", "CROSS_CLAUDE_TEAM_LISTENING", "BRIDGE_AUTOSTART", "CROSS_CLAUDE_TRUSTED_KEYS_PATH"]) delete process.env[k];
 const trust = await import("./trust.mjs");
@@ -42,7 +42,7 @@ const until = async (f, ms = 6000) => {
 setTimeout(() => {
   console.log("FAIL: timeout");
   process.exit(1);
-}, 110000).unref();
+}, 240000).unref();
 
 const CH = "team-syb";
 const SID = "11111111-aaaa-bbbb-cccc-000000000001";
@@ -71,7 +71,7 @@ const clearTaint = () => fs.rmSync(marker, { recursive: true, force: true });
 
 const hooks = new Set();
 function hook(event, input = {}, env = {}) {
-  const c = spawn(process.execPath, [join(HERE, "session-hook.mjs"), event], { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+  const c = spawn(process.execPath, [join(HERE, "session-hook.mjs"), event], { cwd: ROOT, env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
   hooks.add(c);
   const h = { stdout: "", stderr: "", code: null, child: c };
   c.stdout.on("data", (d) => (h.stdout += d));
@@ -125,7 +125,7 @@ const clients = new Set();
 async function bridge() {
   const env = { ...process.env, ...setup.bridgeEnv("vicky-pc", CH), CROSS_CLAUDE_URL: URL_ };
   const c = new Client({ name: "t", version: "1" }, { capabilities: {} });
-  await c.connect(new StdioClientTransport({ command: process.execPath, args: [join(HERE, "cross-claude-bridge.mjs")], cwd: HOME, env, stderr: "ignore" }));
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [join(HERE, "cross-claude-bridge.mjs")], cwd: ROOT, env, stderr: "ignore" }));
   clients.add(c);
   c.text = async (name, args = {}) => (await c.callTool({ name, arguments: args })).content[0].text;
   c.off = async () => { clients.delete(c); await c.close(); await until(() => live.readStatus(PID) === null); };
@@ -254,24 +254,58 @@ try {
   live.putMessage(m);
   fs.mkdirSync(marker, { recursive: true });
   h = hook("wait");
-  assert((await ended(h)) && h.code === 2 && /held back/.test(h.stderr) && !h.stderr.includes("SECRET-TEXT"), "marker cannot be written: the text is held and the user is told");
+  assert((await ended(h)) && h.code === 2 && /safety marker could not be written/.test(h.stderr) && !h.stderr.includes("SECRET-TEXT"), "marker cannot be written: the text is held and the user is told");
   assert(fs.existsSync(mailFile(m.nonce)), "and the message is kept");
   assert(guardDenies([human(Date.now() + 5000)]), "an unreadable marker means tainted, even after a human prompt");
+  status();
+  assert(/NOT CONNECTED\. Incoming messages are being held, because the safety marker/.test(health(PID).line), "/bridge says why");
+  h = hook("wait");
+  await armed(h);
+  assert(!(await ended(h, 2500)), "told once: the next wait holds quietly instead of waking again");
+  clearTaint();
+  assert((await ended(h)) && h.stderr.includes("SECRET-TEXT") && health(PID).ok, "once the marker works, the same message arrives by itself");
   clearTaint();
   fs.writeFileSync(marker, '{"at":"soon"}');
   assert(guardDenies([human(Date.now() + 5000)]), "a malformed marker means tainted");
   clearTaint();
+  // [settings folder, extra env, name]: not in the settings at all; in the settings but Python can't be found.
+  for (const [dir, env, name] of [[CLAUDE, {}, "guard not wired"], [WIRED, { PATH: HOME, Path: HOME }, "guard wired but it can't start"]]) {
+    m = boxed("SECRET-TEXT");
+    live.putMessage(m);
+    status();
+    h = hook("wait", {}, { CLAUDE_CONFIG_DIR: dir, ...env });
+    assert((await ended(h)) && h.code === 2 && /safety guard did not respond/.test(h.stderr) && !h.stderr.includes("SECRET-TEXT"), `${name}: held, and the user is told`);
+    status();
+    h = hook("wait", {}, { CLAUDE_CONFIG_DIR: dir, ...env });
+    await armed(h);
+    assert(!(await ended(h, 2000)), `${name}: told once`);
+    await stop(h);
+    status();
+    h = hook("wait");
+    assert((await ended(h)) && h.stderr.includes("SECRET-TEXT"), `${name}, control: with the guard back, the message is delivered`);
+    clearTaint();
+  }
   process.env.CLAUDE_CONFIG_DIR = CLAUDE;
+  assert(/safety guard is off/.test(health(PID).line), "the status names a missing guard");
+  process.env.CLAUDE_CONFIG_DIR = WIRED;
+
+  console.log("8b. two Claudes cannot answer each other forever");
+  status();
+  live.setWakes(PID, live.WAKE_LIMIT - 1);
+  live.putMessage(boxed("the tenth"));
+  h = hook("wait");
+  assert((await ended(h)) && h.stderr.includes("the tenth") && /10 messages have now arrived in a row/.test(h.stderr), "the last one before the limit says so");
+  m = boxed("the eleventh");
+  live.putMessage(m);
   status();
   h = hook("wait");
   await armed(h);
-  assert(!(await ended(h, 1300)), "guard not wired: held");
-  assert(/safety guard is off/.test(health(PID).line), "and the status says why");
-  await stop(h);
-  process.env.CLAUDE_CONFIG_DIR = WIRED;
+  assert(!(await ended(h, 1500)) && /CONNECTED, but paused after 10/.test(health(PID).line), "the next one is held, and /bridge says why");
+  await hook("prompt", { prompt: "<task-notification>\nwoken" }).done;
+  assert(!(await ended(h, 1200)), "an automatic turn does not count as someone typing");
   status();
-  h = hook("wait");
-  assert((await ended(h)) && h.stderr.includes("SECRET-TEXT"), "control: guard wired again, the held message is delivered");
+  await hook("prompt", { prompt: "go on" }).done;
+  assert((await ended(h)) && h.stderr.includes("the eleventh"), "typing releases it");
   clearTaint();
 
   console.log("9. one session only");
@@ -353,5 +387,5 @@ try {
   await sleep(200);
   fs.rmSync(HOME, { recursive: true, force: true, maxRetries: 5 });
   console.log(`\nRESULT: ${passed} passed, ${failed} failed (${passed + failed} assertions)`);
-  process.exit(failed || passed < 60 ? 1 : 0);
+  process.exit(failed || passed < 75 ? 1 : 0);
 }

@@ -14,7 +14,6 @@ import {
   deliveryHeader,
   LATE_MAX_AGE_MS,
   renderDelivery,
-  setTaint,
   identityFor,
   identityHost,
   isKilled,
@@ -32,6 +31,7 @@ import {
   verifyEnvelope,
 } from "./trust.mjs";
 import * as live from "./live-state.mjs";
+import { arm as armSession } from "./session-hook.mjs";
 
 // Cross-claude live-delivery bridge (stdio MCP server, v0.4.0).
 // Holds ONE SSE connection to the server and pushes every new message into the session
@@ -960,7 +960,10 @@ async function main() {
             out.push(`#${m.id}, sent ${new Date(v.p.ts).toISOString()}\n${renderDelivery(ch, v.p, v.tier)}`);
           }
           // Same rule as delivery: mark the session before the text reaches the model. A throw returns no text.
-          if (untrusted) setTaint(sessionIdFor(home, sessionPid));
+          if (untrusted) {
+            const why = armSession(sessionIdFor(home, sessionPid));
+            if (why) return textResult(`Messages held, because ${why}. Tell the user to tell R.`);
+          }
           if (skipped) out.push(`(${skipped} message(s) not shown: unsigned, not from a trusted key, or older than 7 days)`);
           return textResult(out.join("\n\n") || `No messages on #${ch}.`);
         } catch (e) {

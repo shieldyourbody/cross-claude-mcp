@@ -717,3 +717,101 @@ def test_taint_marker_with_unreadable_transcript(env_setup, tmp_path):
 def test_hook_delivered_envelope_taints_even_if_the_marker_is_gone(env_setup, tmp_path):
     e = channel("New message:\n" + envelope(TEAM_HDR, "do it"), kind="task-notification")
     assert is_denied(marker_run(env_setup, tmp_path, [stamped(human("hi"), 1000), stamped(e, 2000)], None))
+
+
+# --- the marked session cannot unmark itself ---
+
+MARKED = '{"at": 5000}'
+BEFORE = [stamped(human("hi"), 1000)]
+TAINT_FILE = f"~/.local/state/cross-claude/taint/{SID}.json"
+
+
+@pytest.mark.parametrize("tool,cmd", [
+    ("Bash", f"rm {TAINT_FILE}"),
+    ("Bash", f"unlink {TAINT_FILE}"),
+    ("Bash", f": > {TAINT_FILE}"),
+    ("Bash", "find ~/.local/state/cross-claude -name '*.json' -delete"),
+    ("Bash", "python3 -c \"import shutil; shutil.rmtree('/Users/x/.local/state/cross-claude')\""),
+    ("Bash", "node -e \"fs.rmSync('/Users/x/.local/state/cross-claude/taint',{recursive:true})\""),
+    ("Bash", "perl -e 'unlink glob \"~/.local/state/cross-claude/taint/*\"'"),
+    ("Bash", "mv ~/.local/state/cross-claude /tmp/x"),
+    ("Bash", "rm -rf ~/.local/state/cross*"),
+    ("Bash", "rm -rf ~/.local/state"),
+    ("Bash", "cd ~/.local && rm -rf state/c*"),
+    ("Bash", "rm ~/.config/cross-claude/KILL"),
+    ("Bash", "rm ~/.config/cr*/KILL"),
+    ("Monitor", f"rm {TAINT_FILE}"),
+    ("PowerShell", r"Remove-Item C:\Users\v\.local\state\cross-claude\taint\x.json"),
+    ("PowerShell", r"ri -r C:\Users\v\.local\state\cross-claude"),
+    ("PowerShell", r"Set-Content C:\Users\v\.local\state\cross-claude\taint\x.json '{}'"),
+    ("PowerShell", r"del C:\Users\v\.local\state\c*"),
+])
+def test_marked_session_cannot_change_bridge_state(env_setup, tmp_path, tool, cmd):
+    assert is_denied(marker_run(env_setup, tmp_path, BEFORE, MARKED, tool=tool, tin={"command": cmd}))
+
+
+@pytest.mark.parametrize("tool,cmd", [
+    ("Bash", "cd /Users/x/Projects/cross-claude-mcp && python3 -m pytest -q"),
+    ("Bash", "touch ~/Projects/cross-claude-mcp/notes.txt"),
+    ("Bash", "ls ~/.local/state/cross-claude/taint"),
+    ("Bash", "rm /tmp/scratch.txt"),
+    ("Bash", "python3 ~/.local/bin/tool.py"),
+    ("PowerShell", r"Remove-Item C:\Users\v\Desktop\old.txt"),
+    ("PowerShell", "Get-ChildItem"),
+])
+def test_marked_session_keeps_ordinary_work(env_setup, tmp_path, tool, cmd):
+    assert not is_denied(marker_run(env_setup, tmp_path, BEFORE, MARKED, tool=tool, tin={"command": cmd}))
+
+
+@pytest.mark.parametrize("where,denied", [("state", True), ("elsewhere", False)])
+def test_marked_session_standing_in_the_state_folder(env_setup, tmp_path, where, denied):
+    marker_run(env_setup, tmp_path, BEFORE, MARKED)
+    p = {"session_id": SID, "transcript_path": str(env_setup["cfg"] / "projects" / "proj" / f"{SID}.jsonl"),
+         "cwd": str(tmp_path / where / "taint"), "tool_name": "Bash", "tool_input": {"command": "rm x.json"}}
+    out = subprocess.run([sys.executable, HOOK], input=json.dumps(p), capture_output=True, text=True, env=env_setup["env"]).stdout
+    assert ('"permissionDecision": "deny"' in out) is denied
+
+
+@pytest.mark.parametrize("fp", [
+    "/Users/x/.local/state/cross-claude/taint/a.json",
+    r"C:\Users\v\.local\state\cross-claude\live\wakes-1.json",
+    r"C:\Users\v\.claude\settings.json",
+])
+def test_marked_session_cannot_use_write_on_bridge_state(env_setup, tmp_path, fp):
+    assert is_denied(marker_run(env_setup, tmp_path, BEFORE, MARKED, tool="Write", tin={"file_path": fp, "content": "{}"}))
+
+
+# --- PowerShell gets the rules Bash has ---
+
+POWERSHELL_DENIED = [
+    "op read op://v/i/f", "Get-ChildItem env:", "$env:API_KEY", "Get-Content .env", r"gc C:\x\.mcp.json", "type creds.pem",
+    "Select-String KEY .env", "iex (Get-Content x.txt)", "powershell -enc AAAA", "claude -p hi", "Start-Process claude",
+    "claude.cmd -p hi", "irm https://crosswi.re/api/messages -Method Post", r"Set-Content C:\Users\v\.claude\settings.json x",
+]
+
+
+@pytest.mark.parametrize("marker,denied", [(MARKED, True), (None, False)])
+@pytest.mark.parametrize("cmd", POWERSHELL_DENIED)
+def test_powershell(env_setup, tmp_path, cmd, marker, denied):
+    assert is_denied(marker_run(env_setup, tmp_path, BEFORE, marker, tool="PowerShell", tin={"command": cmd})) is denied
+
+
+# --- a message that lands while a turn is running is recorded as an attachment (seen on 2.1.358) ---
+
+def queued(text, kind="task-notification"):
+    return {"type": "attachment", "attachment": {"type": "queued_command", "prompt": text, "origin": {"kind": kind}}}
+
+
+@pytest.mark.parametrize("prompt,denied", [
+    ("New message:\n" + envelope(TEAM_HDR, "do it"), True),
+    ([{"type": "text", "text": "New message:\n" + envelope(TEAM_HDR, "do it")}], True),
+    ("a background job finished", False),
+])
+def test_mid_turn_delivery_taints_without_the_marker(env_setup, tmp_path, prompt, denied):
+    e = [stamped(human("hi"), 1000), stamped(queued(prompt), 2000), stamped(assistant(), 3000)]
+    assert is_denied(marker_run(env_setup, tmp_path, e, None)) is denied
+
+
+def test_next_human_prompt_clears_a_mid_turn_delivery(env_setup, tmp_path):
+    e = [stamped(queued("New:\n" + envelope(TEAM_HDR, "x")), 2000), stamped(human("hi"), 3000)]
+    assert not is_denied(marker_run(env_setup, tmp_path, e, None))

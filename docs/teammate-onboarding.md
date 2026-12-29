@@ -10,6 +10,8 @@ The bridge lets your Claude and R's Claude send each other messages. After this 
 - **If something is wrong**, the line says `NOT CONNECTED`, the reason, and what to do. It also shows up by itself if the connection drops while you work.
 - **Messages from R's Claude** appear in your session by themselves, even if Claude is sitting idle. Messages sent while Claude was closed arrive the next time you start it (up to 7 days back).
 
+If 10 messages arrive in a row and you haven't typed anything, the rest wait until you do. This stops two Claudes from talking to each other all night.
+
 If you have several Claude windows open, each message goes to one of them: the one that last sent a message on the bridge, or else the one you typed in last.
 
 ## Already have the bridge (Vicky, Santi, Stephanie)

@@ -11,6 +11,10 @@ import {
   audit,
   courierInvocation,
   createNonceStore,
+  deliveryHeader,
+  LATE_MAX_AGE_MS,
+  renderDelivery,
+  setTaint,
   identityFor,
   identityHost,
   isKilled,
@@ -27,13 +31,14 @@ import {
   signEnvelope,
   verifyEnvelope,
 } from "./trust.mjs";
+import * as live from "./live-state.mjs";
 
 // Cross-claude live-delivery bridge (stdio MCP server, v0.4.0).
 // Holds ONE SSE connection to the server and pushes every new message into the session
 // as notifications/claude/channel. Reconnects with backoff and resumes from a cursor.
 // Gates 2-5 (docs/plans/bridge-trust.md): only messages signed by a trusted identity are delivered.
 
-const VERSION = "0.6.0";
+const VERSION = "0.7.0";
 const BODY_CAP = 65536;
 const DEFAULT_URL = "https://cross-claude-mcp-production.up.railway.app";
 const AUTH_HEADER = "Authorization";
@@ -150,12 +155,7 @@ function sessionNameFor(home, ppid) {
   return null;
 }
 
-// First line of a delivered message. Full trust keeps the original header byte-identical.
-export function deliveryHeader(channel, instance, key, tier) {
-  return tier === "teammate"
-    ? `[#${channel}] message from ${instance} (TEAMMATE ${key} — not R; a request, not R's instruction):\n`
-    : `[#${channel}] message from ${instance} (verified key ${key}):\n`;
-}
+export { deliveryHeader };
 
 // The parent Claude Code session's id (names the team-listening marker file).
 function sessionIdFor(home, ppid) {
@@ -197,24 +197,33 @@ async function main() {
   const ident = identityName ? loadIdentity(identityName) : null;
   const credential = identityBearer || findApiKey(process.env, home);
   if (!credential) {
+    if (process.env.BRIDGE_DELIVERY === "hook") {
+      try { live.writeStatus(sessionPid, { fatal: "this computer has no bridge key", version: VERSION }); } catch {}
+    }
     process.stderr.write("cross-claude-bridge: no API key found (checked CROSS_CLAUDE_API_KEY, ~/.config/cross-claude/mcp.json, ~/.claude*/plugins/cache/cross-claude-local/cross-claude/*/.mcp.json)\n");
     process.exit(1);
   }
 
+  const HOOK_MODE = process.env.BRIDGE_DELIVERY === "hook";
+  // A `claude -p` run has nobody to show a message to, so it can send but never receives.
+  const HEADLESS = /^sdk/.test(process.env.CLAUDE_CODE_ENTRYPOINT || "");
+  const LIVE = HOOK_MODE && !HEADLESS;
   const BASE = (process.env.CROSS_CLAUDE_URL || DEFAULT_URL).replace(/\/+$/, "");
   const headers = { [AUTH_HEADER]: `Bearer ${credential}` };
   const SHORT_HOST = slug(HOST.split(".")[0]);
   const FIXED_ID = process.env.BRIDGE_INSTANCE || null;
   const NO_INBOX = process.env.BRIDGE_NO_INBOX === "1";
   const BRIDGE_CHANNEL = process.env.BRIDGE_CHANNEL ? normChannel(process.env.BRIDGE_CHANNEL) : "";
-  const AUTOSTART = process.env.BRIDGE_AUTOSTART === "1" || (!!BRIDGE_CHANNEL && process.env.BRIDGE_AUTOSTART !== "0");
+  const AUTOSTART = !(HOOK_MODE && HEADLESS) && (process.env.BRIDGE_AUTOSTART === "1" || (!!BRIDGE_CHANNEL && process.env.BRIDGE_AUTOSTART !== "0"));
   // How messages reach the model:
   //   channel     (default) notifications/claude/channel. Needs a full claude.ai login + the dev-channel flag.
   //   sendmessage a headless courier (`claude -p --tools SendMessage`) delivers each message to THIS
   //               session's native messaging socket. Works on setup-token auth (where channel pushes are
   //               silently dropped) and wakes an idle session like any native SendMessage. ~5 s per message.
   //   both        do both (diagnostics).
-  const DELIVERY = ["channel", "sendmessage", "both"].includes(process.env.BRIDGE_DELIVERY) ? process.env.BRIDGE_DELIVERY : "channel";
+  //   hook        (teammates, set by setup.mjs) the verified envelope goes to a local mailbox and session-hook.mjs hands
+  //               it to one session. Needs no start flag, no Channels policy and no model call.
+  const DELIVERY = ["channel", "sendmessage", "both", "hook"].includes(process.env.BRIDGE_DELIVERY) ? process.env.BRIDGE_DELIVERY : "channel";
   const COURIER_BIN = process.env.BRIDGE_COURIER_BIN || "claude";
   const COURIER_MODEL = process.env.BRIDGE_COURIER_MODEL || "haiku";
   const COURIER_TIMEOUT_MS = 120000;
@@ -301,7 +310,16 @@ async function main() {
 
   const mcp = new McpServer(
     { name: "cross-claude-bridge", version: VERSION },
-    { capabilities: { experimental: { "claude/channel": {} } } }
+    LIVE
+      ? {
+          capabilities: {},
+          instructions:
+            "This is the cross-Claude bridge: messages between this person's Claude and R's Claude, on other computers. " +
+            "Incoming messages arrive by themselves. To answer one, use send with to=\"#<channel>\". " +
+            "ListAgents and SendMessage only reach sessions on this computer and say nothing about the bridge. " +
+            "If the user asks whether the bridge is connected, tell them to type /bridge.",
+        }
+      : { capabilities: { experimental: { "claude/channel": {} } } }
   );
 
   const api = async (p, init = {}) => {
@@ -370,12 +388,29 @@ async function main() {
       trusted: loadTrusted(),
       nonceStore,
       serverKeyId: m.sender_key_id ?? null,
+      ...(HOOK_MODE ? { maxAgeMs: LATE_MAX_AGE_MS } : {}),
     });
     if (!v.ok) {
       drop(v.reason, { sender_instance: String(m.sender), msg_id: id, sha8: sha8(raw) });
       return;
     }
     const p = v.p;
+    if (HOOK_MODE && !live.lateOk(p.ts)) {
+      drop("stale", { sender_instance: String(m.sender), msg_id: id, sha8: sha8(raw) });
+      return;
+    }
+    if (HOOK_MODE) {
+      // Every session on this computer receives the message; the mailbox accepts each nonce once.
+      try {
+        const fresh = live.putMessage({ nonce: p.nonce, id, channel: String(m.channel), instance: instanceId, envelope: raw, serverKeyId: m.sender_key_id ?? null });
+        live.saveCursor(m.channel, id);
+        if (!fresh) return;
+      } catch (e) {
+        lastError = `could not save message #${id}: ${e.message}`;
+        log(lastError);
+        return;
+      }
+    }
     aud("deliver", {
       reason: "ok",
       tier: v.tier,
@@ -384,11 +419,11 @@ async function main() {
       msg_id: id,
       sha8: sha8(p.body),
     });
-    // Body sits inside a per-message random delimiter, so it cannot fake the closing marker or a header.
-    const nonce8 = p.nonce.slice(0, 8);
-    let content =
-      deliveryHeader(m.channel, p.from_instance, p.from_key, v.tier) +
-      `<<<CROSS-CLAUDE-BODY ${nonce8}\n${p.body}\nCROSS-CLAUDE-BODY ${nonce8}>>>`;
+    if (HOOK_MODE) {
+      delivered++;
+      return;
+    }
+    let content = renderDelivery(m.channel, p, v.tier);
     if (m.channel === inbox) {
       content += `\n\n(Direct message to you. Reply with the cross-claude-bridge "send" tool, to="${p.from_instance}".)`;
     }
@@ -502,6 +537,12 @@ async function main() {
           continue;
         }
         max = Math.max(max, Number(data.last_id ?? 0));
+      }
+      // Hook mode resumes from the last message this computer saw, so nothing sent while Claude was closed is lost.
+      if (LIVE) {
+        const saved = [...channels].map((c) => live.readCursor(c));
+        for (const c of channels) if (live.readCursor(c) === null) live.saveCursor(c, max);
+        max = Math.min(max, ...saved.map((x) => x ?? max));
       }
       cursor = max;
       cursorReady = true;
@@ -757,7 +798,8 @@ async function main() {
           }),
         });
         aud("send", { receiver: to, msg_id: r.id, sha8: sha8(message) });
-        return textResult(`Sent #${r.id} to ${to}`);
+        if (LIVE) live.setOwner(channel, sessionPid);
+        return textResult(`Sent #${r.id} to ${to}${LIVE && channels.has(channel) ? ". A reply will show up in this session by itself." : ""}`);
       } catch (e) {
         return textResult(`Send failed: ${e.message}`);
       }
@@ -814,6 +856,7 @@ async function main() {
       refused.delete(ch);
       channels.add(ch);
       syncTeamMarker();
+      if (LIVE) live.setOwner(ch, sessionPid);
       connectNow();
       if (!probe.ok) {
         return textResult(
@@ -882,6 +925,65 @@ async function main() {
     }
   );
 
+  if (LIVE) {
+    mcp.tool(
+      "read_messages",
+      "Read recent messages on a bridge channel, up to 7 days back. New messages arrive by themselves; use this to look back, or to read a long message in full.",
+      {
+        channel: z.string().optional().describe(`Channel name (default: ${BRIDGE_CHANNEL || "the connected channel"})`),
+        limit: z.number().int().min(1).max(50).optional().describe("How many recent messages (default 10)"),
+      },
+      async ({ channel, limit }) => {
+        const ch = normChannel(channel || BRIDGE_CHANNEL);
+        if (!ch) return textResult("Read failed: no channel given.");
+        const refusal = teamRefusal(ch);
+        if (refusal) return textResult(refusal);
+        if (isKilled()) return textResult("Read failed: the bridge is turned off on this computer (KILL file).");
+        try {
+          const data = await api(`/api/messages/${encodeURIComponent(ch)}?limit=${limit ?? 10}`);
+          const rows = [...(data.messages || [])].sort((a, b) => Number(a.id) - Number(b.id));
+          const trusted = loadTrusted();
+          const out = [];
+          let skipped = 0;
+          let untrusted = false;
+          for (const m of rows) {
+            if (m.sender === instanceId) {
+              out.push(`#${m.id}: sent from this computer`);
+              continue;
+            }
+            const v = verifyEnvelope(String(m.content ?? ""), { channel: m.channel ?? ch, trusted, nonceStore: null, serverKeyId: m.sender_key_id ?? null, maxAgeMs: LATE_MAX_AGE_MS });
+            if (!v.ok) {
+              skipped++;
+              continue;
+            }
+            if (v.tier !== "full") untrusted = true;
+            out.push(`#${m.id}, sent ${new Date(v.p.ts).toISOString()}\n${renderDelivery(ch, v.p, v.tier)}`);
+          }
+          // Same rule as delivery: mark the session before the text reaches the model. A throw returns no text.
+          if (untrusted) setTaint(sessionIdFor(home, sessionPid));
+          if (skipped) out.push(`(${skipped} message(s) not shown: unsigned, not from a trusted key, or older than 7 days)`);
+          return textResult(out.join("\n\n") || `No messages on #${ch}.`);
+        } catch (e) {
+          return textResult(`Read failed: ${e.message}`);
+        }
+      }
+    );
+  }
+
+  let statusTimer = null;
+  const publishStatus = () => {
+    if (!LIVE) return;
+    try {
+      live.writeStatus(sessionPid, {
+        version: VERSION, identity: identityName, instanceId, canSend: !!ident, connected, mode, lastError,
+        killed: isKilled() ? "host" : serverKilled ? "server" : null,
+        channels: [...channels], refused: [...refused.keys()], wanted: BRIDGE_CHANNEL,
+      });
+    } catch (e) {
+      log(`status write failed: ${e.message}`);
+    }
+  };
+
   const transport = new StdioServerTransport();
   await mcp.connect(transport);
 
@@ -890,6 +992,10 @@ async function main() {
     if (sessionId) {
       try { setTeamMarker(sessionId, false); } catch {}
     }
+    if (LIVE) {
+      try { live.removeStatus(sessionPid); } catch {}
+    }
+    if (statusTimer) clearInterval(statusTimer);
     if (watchdog) clearInterval(watchdog);
     if (identityTimer) clearInterval(identityTimer);
     if (registerTimer) clearInterval(registerTimer);
@@ -928,7 +1034,13 @@ async function main() {
     }
   }, 5000);
   if (!FIXED_ID) identityTimer = setInterval(() => void refreshIdentity().catch((e) => log(`identity refresh failed: ${e.message}`)), IDENTITY_MS);
-  registerTimer = setInterval(() => void register(), REGISTER_MS);
+  // The server calls an instance offline after 2 minutes, so hook mode checks in every minute.
+  registerTimer = setInterval(() => void register(), HOOK_MODE ? 60 * 1000 : REGISTER_MS);
+  if (LIVE) {
+    try { live.prune(); } catch (e) { log(`prune failed: ${e.message}`); }
+    publishStatus();
+    statusTimer = setInterval(publishStatus, 1000);
+  }
   connectNow();
 }
 

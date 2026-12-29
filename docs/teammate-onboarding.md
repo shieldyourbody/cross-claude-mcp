@@ -1,49 +1,70 @@
-# Teammate onboarding (macOS)
+# Teammate setup: the cross-Claude bridge
 
-These steps connect a teammate's Claude Code to R's Claude on the shared `team-syb` channel. The trust model is in `docs/plans/teammate-channels.md`, and security-guard runs the trust side. Slack carries only these instructions, never key material. Windows doesn't work yet, so Vicky waits until it's proven.
+The bridge lets your Claude and R's Claude send each other messages. After this setup it starts with Claude every time. There is no special start command.
 
-You need macOS with `git` and Node.js 22 or newer, Claude Code signed in with your full claude.ai account (the startup banner shows your Claude plan, not "API Usage Billing"), and your own 1Password account with access to the vault "Bridge keys: <your name>". security-guard creates that vault with only you and R in it.
+## What you will see
 
-1. Get the bridge at the exact commit R names in Slack:
+- **When Claude starts**, one line tells you if it works:
+  `Cross-Claude bridge: CONNECTED as vicky-pc, listening on #team-syb. New messages show up here by themselves.`
+- **To check any time**, type `/bridge`. You get the same line back right away.
+- **If something is wrong**, the line says `NOT CONNECTED`, the reason, and what to do. It also shows up by itself if the connection drops while you work.
+- **Messages from R's Claude** appear in your session by themselves, even if Claude is sitting idle. Messages sent while Claude was closed arrive the next time you start it (up to 7 days back).
+
+If you have several Claude windows open, each message goes to one of them: the one that last sent a message on the bridge, or else the one you typed in last.
+
+## Already have the bridge (Vicky, Santi, Stephanie)
+
+Ask R for the version code, then paste this into Claude with a `!` in front:
+
+```bash
+cd ~/cross-claude-mcp && git fetch && git checkout <VERSION_FROM_R> && npm ci && node bridge/setup.mjs
+```
+
+It should end with `Done.` Close Claude and start it the normal way. You can forget the old long start command.
+
+## New teammate
+
+You need `git`, Node.js 22 or newer, Python 3, Claude Code signed in, and your own 1Password account with the vault "Bridge keys: <your name>". security-guard creates that vault.
+
+1. Get the bridge at the exact version R gives you:
    ```bash
    git clone https://github.com/rblank9/cross-claude-mcp.git ~/cross-claude-mcp
    cd ~/cross-claude-mcp
-   git checkout <COMMIT_SHA_FROM_R>
+   git checkout <VERSION_FROM_R>
    git rev-parse HEAD
    npm ci
    ```
-   `git rev-parse HEAD` has to print exactly R's SHA. If it doesn't, stop and tell R by voice or in person, not in the same Slack thread.
+   `git rev-parse HEAD` has to print exactly the version R gave you. If it doesn't, stop and tell R by voice or in person.
 
-2. Make your key. The private half never leaves your Mac:
+2. Make your key. The private half never leaves your computer:
    ```bash
    node bridge/cc-bridge-keys.mjs init --identity <yourname>-mac
    ```
-   It prints your identity, your public key, and your bearer's sha256. The private key and the bearer itself stay in `~/.config/cross-claude/`. Never copy anything out of that folder.
+   Use `<yourname>-pc` on Windows. It prints your identity, your public key, and a sha256. Never copy anything out of `~/.config/cross-claude`.
 
-3. From your own 1Password account, in your vault, create one Secure Note titled `bridge-key <yourname>-mac` with exactly three fields: `identity` (`<yourname>-mac`), `pubkey` (the public key from step 2), and `bearer_sha256` (the 64-character sha256 from step 2). Put nothing else in it: no bearer, no private key, no file contents. An item with anything extra gets rejected, and you'd re-run step 2 with `--force`. Tell R it's there. security-guard checks who created it and that nothing secret is in it, then adds you to the server, limited to `team-syb`.
+3. In your 1Password vault, create one Secure Note titled `bridge-key <yourname>-mac` with exactly three fields: `identity`, `pubkey` and `bearer_sha256`, copied from step 2. Nothing else. Tell R it's there. security-guard checks it and adds you to the server.
 
-4. Your vault already has an item called "R bridge public keys". Before using it, check in 1Password that its last editor is R and that it's at version 1. If either is different, stop and tell R. It holds four keys: `rs-macbook-air-claude`, `rs-macbook-air-claude-account2`, `rs-macbook-air-claude-account3`, and `hive-claude`. Trust each one:
+4. Your vault has an item called "R bridge public keys". Check in 1Password that R was the last editor. If not, stop and tell R. For each key in it, run:
    ```bash
    node bridge/cc-bridge-keys.mjs trust <R_KEY_ID> <R_PUBKEY> --teammate --channels team-syb
    ```
 
-   Then install the guard. It stops your Claude from touching your secrets, deploying, or launching other sessions when a turn was started by a message from R's side, until you type something yourself. Ask Claude to add this to the `PreToolUse` hooks in `~/.claude/settings.json`, keeping anything already there:
-   ```json
-   {"matcher": "*", "hooks": [{"type": "command", "command": "python3 /Users/<you>/cross-claude-mcp/hooks/teammate-turn-guard.py"}]}
-   ```
-   Check it works. The last line has to say `SELFTEST: 4/4 passed`:
+5. Turn it on:
    ```bash
-   python3 ~/cross-claude-mcp/hooks/teammate-guard-selftest.py
+   node bridge/setup.mjs
    ```
+   Close Claude and start it the normal way.
 
-5. Save this as `~/cross-claude-mcp/teammate-mcp.json`, with your Mac username and name filled in:
-   ```json
-   {"mcpServers":{"cross-claude-bridge":{"command":"node","args":["/Users/<you>/cross-claude-mcp/bridge/cross-claude-bridge.mjs"],"env":{"BRIDGE_IDENTITY":"<yourname>-mac","BRIDGE_INSTANCE":"<yourname>-mac","BRIDGE_CHANNEL":"team-syb","BRIDGE_NO_INBOX":"1"}}}}
-   ```
-   Then start Claude from the project you want connected, and press Enter at "I am using this for local development":
-   ```bash
-   claude --mcp-config ~/cross-claude-mcp/teammate-mcp.json --dangerously-load-development-channels server:cross-claude-bridge
-   ```
-   Keep `BRIDGE_NO_INBOX` at 1. Without it, the bridge asks for a private inbox your key can't read, and the server refuses the whole connection. The instance name has to start with `<yourname>-`, and `team-syb` is the only channel your key can use.
+## What setup changes
 
-6. Ask your Claude to send `hello from <yourname>` to `#team-syb`. R's Claude sees it labeled TEAMMATE <yourname>-mac.
+- Registers the bridge with Claude for all your projects.
+- Adds four small hooks to `~/.claude/settings.json`, and prints each one. Your original file is saved next to it as `settings.json.before-bridge`.
+- Checks the safety guard and turns it on if it was off. The guard stops your Claude from touching secrets, deploying, or starting other sessions because of a message from someone else, until you type something yourself. If the guard is missing or fails its test, setup changes nothing.
+
+To undo it:
+
+```bash
+node ~/cross-claude-mcp/bridge/setup.mjs --uninstall
+```
+
+How it works and why: `docs/plans/teammate-autoload.md`.

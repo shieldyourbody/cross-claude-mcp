@@ -294,7 +294,57 @@ def bridge_sourced(entry):
         # or the marker inline is not courier traffic; a real delimiter with a bad header still
         # taints via trusted_message (fail closed).
         return any(BODY_OPEN_RE.match(ln.strip()) for ln in message_text(entry).splitlines())
+    if kind == "task-notification":
+        # Hook delivery (bridge/session-hook.mjs). The taint marker is what protects this path; this
+        # is a second check for a transcript that shows a delivery whose marker has gone missing.
+        return any(BODY_OPEN_RE.match(ln.strip()) for ln in message_text(entry).splitlines())
     return False
+
+
+def entry_ms(entry):
+    ts = entry.get("timestamp") if isinstance(entry, dict) else None
+    if not isinstance(ts, str):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() * 1000
+    except ValueError:
+        return None
+
+
+def marker_ms(session_id):
+    """Taint marker written by the bridge before it releases teammate text (bridge/trust.mjs setTaint).
+    None = no marker; a number = when it was written; inf = unreadable or malformed, so nothing clears it."""
+    marker_dir = os.path.join(state_dir(), "taint")
+    if not (isinstance(session_id, str) and SESSION_ID_RE.match(session_id)):
+        # No usable session id: fail closed if any session on this machine is marked.
+        try:
+            return float("inf") if os.listdir(marker_dir) else None
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return float("inf")
+    try:
+        with open(os.path.join(marker_dir, session_id + ".json"), encoding="utf-8-sig") as f:
+            at = json.load(f)["at"]
+    except FileNotFoundError:
+        return None
+    except Exception:
+        return float("inf")
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or at != at:
+        return float("inf")
+    return at
+
+
+def marker_taint(entries, at):
+    """Tainted until a human-typed entry newer than the marker. An entry with no timestamp never clears it."""
+    if at is None:
+        return False
+    for entry in entries:
+        if human_typed_text(entry) is not None:
+            ms = entry_ms(entry)
+            if ms is not None and ms > at:
+                return False
+    return True
 
 
 def state_dir():
@@ -506,7 +556,7 @@ def main():
         if not isinstance(payload, dict):
             raise ValueError(f"hook input is {type(payload).__name__}, not an object")
     except (OSError, ValueError) as e:
-        if team_listening(None):
+        if team_listening(None) or marker_ms(None) is not None:
             emit_deny("unreadable hook input while team-listening")
             return 0
         sys.stderr.write(f"teammate-turn-guard: unreadable hook input ({type(e).__name__}); allowing, session not team-listening\n")
@@ -515,6 +565,7 @@ def main():
     tool = str(payload.get("tool_name") or "")
     tin = payload.get("tool_input")
     session_id = payload.get("session_id")
+    marked_at = marker_ms(session_id)
 
     path = root_transcript(payload)
     if path is None and "agent_id" not in payload:
@@ -522,7 +573,7 @@ def main():
     try:
         entries = read_entries(path)
     except (OSError, ValueError, TypeError) as e:
-        if team_listening(session_id):
+        if team_listening(session_id) or marked_at is not None:
             rule = denial(tool, tin)
             if rule:
                 emit_deny(rule)
@@ -531,7 +582,7 @@ def main():
         emit_failopen(path, type(e).__name__)
         return 0
 
-    if not taint(entries, trusted_keys()):
+    if not (marker_taint(entries, marked_at) or taint(entries, trusted_keys())):
         return 0
     rule = denial(tool, tin)
     if rule:

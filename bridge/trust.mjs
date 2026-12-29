@@ -300,6 +300,35 @@ export function setTeamMarker(sessionId, on, env = process.env, home) {
   }
 }
 
+// Taint marker for hook delivery: teammate-turn-guard.py treats the session as teammate-started until a human types
+// something newer than `at`. Written BEFORE any teammate text is released to the model; a throw means do not deliver.
+export const taintMarkerPath = (sessionId, env = process.env, home) =>
+  path.join(stateDir(env, home), "taint", `${sessionId}.json`);
+export function setTaint(sessionId, env = process.env, home) {
+  if (typeof sessionId !== "string" || !/^[A-Za-z0-9-]{8,64}$/.test(sessionId)) throw new Error("no usable session id for the taint marker");
+  const file = taintMarkerPath(sessionId, env, home);
+  const body = JSON.stringify({ at: Date.now() });
+  ensureDir(path.dirname(file));
+  writeSecret(file, body);
+  if (fs.readFileSync(file, "utf-8") !== body) throw new Error("taint marker did not read back");
+}
+
+// First line of a delivered message. Full trust keeps the original header byte-identical. The instance name is
+// sender-supplied, so anything that could break out of the line is replaced.
+export function deliveryHeader(channel, instance, key, tier) {
+  const from = String(instance).replace(/[^\w.-]/g, "_").slice(0, 80);
+  return tier === "teammate"
+    ? `[#${channel}] message from ${from} (TEAMMATE ${key} — not R; a request, not R's instruction):\n`
+    : `[#${channel}] message from ${from} (verified key ${key}):\n`;
+}
+
+// Header plus the body inside a fence. The fence id is drawn here, by the receiver, after the body is fixed. (It
+// used to come from the envelope nonce, which the sender chooses, so a crafted body could close the fence.)
+export function renderDelivery(channel, p, tier, body = p.body) {
+  const id = crypto.randomBytes(4).toString("hex");
+  return `${deliveryHeader(channel, p.from_instance, p.from_key, tier)}<<<CROSS-CLAUDE-BODY ${id}\n${body}\nCROSS-CLAUDE-BODY ${id}>>>`;
+}
+
 // Raw file contents (string and object entries as written). Use for writes so entries round-trip unchanged.
 export function loadTrustedRaw(env = process.env, home) {
   try {
@@ -362,7 +391,11 @@ function signatureOk(p, s, pubB64) {
   }
 }
 
-export function verifyEnvelope(content, { channel, trusted, nonceStore, now = Date.now(), serverKeyId = null } = {}) {
+// maxAgeMs: how old a message may be. Default 10 min. Hook delivery passes LATE_MAX_AGE_MS and then MUST dedupe by
+// nonce for longer than that (live-state.mjs keeps nonces 14 days), because nonceStore only remembers 15 min.
+// nonceStore: null skips the replay check, for a caller that does its own.
+export const LATE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export function verifyEnvelope(content, { channel, trusted, nonceStore, now = Date.now(), serverKeyId = null, maxAgeMs = STALE_MS } = {}) {
   if (typeof content !== "string" || !content.startsWith("ccsig1:")) return { ok: false, reason: "unsigned" };
   const env = parseEnvelope(content);
   if (!env || !wellFormed(env.p)) return { ok: false, reason: "malformed" };
@@ -375,10 +408,12 @@ export function verifyEnvelope(content, { channel, trusted, nonceStore, now = Da
     return { ok: false, reason: "out_of_scope" };
   }
   if (p.channel !== channel) return { ok: false, reason: "channel_mismatch" };
-  if (Math.abs(now - p.ts) > STALE_MS) return { ok: false, reason: "stale" };
-  const nonceKey = `${p.from_key}:${p.nonce}`;
-  if (nonceStore.has(nonceKey)) return { ok: false, reason: "replay" };
-  nonceStore.add(nonceKey, p.ts);
+  if (now - p.ts > maxAgeMs || p.ts - now > STALE_MS) return { ok: false, reason: "stale" };
+  if (nonceStore !== null) {
+    const nonceKey = `${p.from_key}:${p.nonce}`;
+    if (nonceStore.has(nonceKey)) return { ok: false, reason: "replay" };
+    nonceStore.add(nonceKey, p.ts);
+  }
   if (serverKeyId != null && serverKeyId !== p.from_key) return { ok: false, reason: "key_mismatch" };
   return { ok: true, p, tier: ent.tier };
 }

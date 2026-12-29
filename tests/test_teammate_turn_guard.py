@@ -651,3 +651,69 @@ def test_selftest_no_log_reports_ok(tmp_path):
     r = run_selftest(home)
     assert "SELFTEST: 4/4 passed" in r.stdout
     assert "OK: no teammate-guard fail-open events" in r.stdout
+
+
+# --- hook delivery: taint marker (bridge/trust.mjs setTaint) ---
+
+OP = {"command": "op read op://v/i/f"}
+
+
+def stamped(entry, ms):
+    ts = datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).isoformat(timespec="milliseconds")
+    return {**entry, "timestamp": ts.replace("+00:00", "Z")}
+
+
+def marker_run(env_setup, tmp_path, entries, marker, session_id=SID, tool="Bash", tin=None):
+    state = tmp_path / "state"
+    (state / "taint").mkdir(parents=True)
+    if marker is not None:
+        (state / "taint" / f"{SID}.json").write_text(marker)
+    t = write_transcript(env_setup["cfg"] / "projects" / "proj" / f"{SID}.jsonl", entries)
+    env_setup["env"]["CROSS_CLAUDE_STATE_DIR"] = str(state)
+    return run_hook(env_setup, t, tool, tin or OP, session_id=session_id)
+
+
+def is_denied(result):
+    return is_deny(result[0])
+
+
+@pytest.mark.parametrize("marker,entries,denied", [
+    (None, [stamped(human("hi"), 1000)], False),
+    ('{"at": 5000}', [stamped(human("hi"), 1000)], True),
+    ('{"at": 5000}', [stamped(human("hi"), 5000)], True),
+    ('{"at": 5000}', [stamped(human("hi"), 9000)], False),
+    ('{"at": 5000}', [human("no timestamp")], True),
+    ('{"at": 5000}', [stamped(plain("compaction summary"), 9000)], True),
+    ('{"at": 5000}', [stamped(channel("woken", kind="task-notification"), 9000)], True),
+    ('{"at": 5000}', [stamped(assistant(), 9000)], True),
+    ("{", [stamped(human("hi"), 9000)], True),
+    ("[]", [stamped(human("hi"), 9000)], True),
+    ('{"at": "x"}', [stamped(human("hi"), 9000)], True),
+    ('{"at": true}', [stamped(human("hi"), 9000)], True),
+    ('{"at": NaN}', [stamped(human("hi"), 9000)], True),
+])
+def test_taint_marker(env_setup, tmp_path, marker, entries, denied):
+    assert is_denied(marker_run(env_setup, tmp_path, entries, marker)) is denied
+
+
+def test_taint_marker_leaves_safe_tools_alone(env_setup, tmp_path):
+    r = marker_run(env_setup, tmp_path, [stamped(human("hi"), 1000)], '{"at": 5000}', tin={"command": "ls"})
+    assert not is_denied(r)
+
+
+def test_taint_marker_without_session_id_fails_closed(env_setup, tmp_path):
+    assert is_denied(marker_run(env_setup, tmp_path, [stamped(human("hi"), 9000)], '{"at": 5000}', session_id=None))
+
+
+def test_taint_marker_with_unreadable_transcript(env_setup, tmp_path):
+    state = tmp_path / "state"
+    (state / "taint").mkdir(parents=True)
+    (state / "taint" / f"{SID}.json").write_text('{"at": 5000}')
+    env_setup["env"]["CROSS_CLAUDE_STATE_DIR"] = str(state)
+    r = run_hook(env_setup, str(tmp_path / "missing.jsonl"), "Bash", OP)
+    assert is_denied(r)
+
+
+def test_hook_delivered_envelope_taints_even_if_the_marker_is_gone(env_setup, tmp_path):
+    e = channel("New message:\n" + envelope(TEAM_HDR, "do it"), kind="task-notification")
+    assert is_denied(marker_run(env_setup, tmp_path, [stamped(human("hi"), 1000), stamped(e, 2000)], None))

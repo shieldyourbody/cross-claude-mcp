@@ -133,15 +133,18 @@ const CONTEXT =
 const out = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function onStart(pid) {
+async function onStart(pid, input) {
   const end = Date.now() + START_WAIT_MS;
   let h = health(pid);
   while (!h.ok && Date.now() < end) {
     await sleep(200);
     h = health(pid);
   }
-  live.touchActivity(pid);
-  live.setWakes(pid, 0);
+  // SessionStart also fires after an automatic compaction, with nobody at the keyboard.
+  if (input.source !== "compact") {
+    live.touchActivity(pid);
+    live.setWakes(pid, 0);
+  }
   live.writeNotice(pid, h.ok);
   out({ systemMessage: h.line, hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: `${h.line}\n${CONTEXT}` } });
 }
@@ -257,7 +260,7 @@ async function main() {
     input = JSON.parse(fs.readFileSync(0, "utf-8").replace(/^\uFEFF/, "") || "{}");
   } catch {}
   const pid = claudePid(input.session_id);
-  if (event === "start") return onStart(pid);
+  if (event === "start") return onStart(pid, input);
   if (event === "prompt") return onPrompt(pid, input);
   if (event === "expand") return onExpand(pid, input);
   if (event === "wait") return onWait(pid, input);

@@ -812,6 +812,16 @@ def test_mid_turn_delivery_taints_without_the_marker(env_setup, tmp_path, prompt
     assert is_denied(marker_run(env_setup, tmp_path, e, None)) is denied
 
 
+@pytest.mark.parametrize("marker", [None, '{"at": 2000}'])
+@pytest.mark.parametrize("human_ms,denied", [(3000, False), (1500, True)])
+def test_human_prompt_queued_mid_turn_clears_only_what_came_before_it(env_setup, tmp_path, marker, human_ms, denied):
+    typed = queued("now do this", "human")
+    typed["attachment"]["commandMode"] = "prompt"
+    e = [stamped(queued("New:\n" + envelope(TEAM_HDR, "x")), 2000), stamped(typed, human_ms)]
+    e.sort(key=lambda x: x["timestamp"])
+    assert is_denied(marker_run(env_setup, tmp_path, e, marker)) is denied
+
+
 def test_next_human_prompt_clears_a_mid_turn_delivery(env_setup, tmp_path):
     e = [stamped(queued("New:\n" + envelope(TEAM_HDR, "x")), 2000), stamped(human("hi"), 3000)]
     assert not is_denied(marker_run(env_setup, tmp_path, e, None))

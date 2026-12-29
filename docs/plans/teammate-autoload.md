@@ -29,9 +29,9 @@ R's own machines are unchanged. They keep courier delivery through ccx, and setu
 - Claims are atomic, and a nonce can be claimed once ever.
 - Before each delivery the hook runs the wired guard, for this session, on a call it must refuse. Anything but a refusal (not wired, Python missing) holds the message.
 - A held message is reported once. After that the hook keeps trying quietly, and the message arrives by itself once the cause is fixed. `/bridge` says why it is held.
-- After 10 messages in a row with nobody typing, the rest wait until the user types. Automatic wake-ups also fire UserPromptSubmit, so the hook does not count those as typing.
-- A marked session cannot change the bridge's state or config folders: by name, by wildcard, by parent folder, from inside them, or through an interpreter. The guard matches command text, so a command that builds the path at run time gets past it. The transcript is then the second check: the delivered message itself still taints the session.
-- A message that lands in the middle of a turn is recorded as a `queued_command` attachment, and the guard reads those too. A human prompt queued the same way does not lift the taint; the next normal prompt does.
+- After 10 messages in a row with nobody typing, the rest wait until the user types. A restart after automatic compaction does not reset the count. Automatic wake-ups also fire UserPromptSubmit, so the hook does not count those as typing.
+- A marked session cannot change the bridge's state or config folders: by name, by wildcard, by parent folder, from inside them, or through an interpreter. The guard matches command text, so a command that builds the path at run time gets past it (known limit, accepted by security-guard). The transcript is then the second check: the delivered message itself still taints the session.
+- A message that lands in the middle of a turn is recorded as a `queued_command` attachment, and the guard reads those too. A prompt the user types mid-turn is recorded the same way with origin `human`, and lifts the taint like any other typed prompt.
 - The guard covers the PowerShell tool with the same rules as Bash.
 - The fence id is drawn by the receiver. It used to come from the envelope nonce, which the sender picks.
 - `claude -p` runs never take messages.

@@ -303,9 +303,17 @@ try {
   assert(!(await ended(h, 1500)) && /CONNECTED, but paused after 10/.test(health(PID).line), "the next one is held, and /bridge says why");
   await hook("prompt", { prompt: "<task-notification>\nwoken" }).done;
   assert(!(await ended(h, 1200)), "an automatic turn does not count as someone typing");
+  const typedAt = live.readActivity(PID);
+  status();
+  await hook("start", { source: "compact" }).done;
+  assert(live.readWakes(PID) === live.WAKE_LIMIT && live.readActivity(PID) === typedAt, "a restart after compaction resets neither the count nor the typing time");
   status();
   await hook("prompt", { prompt: "go on" }).done;
   assert((await ended(h)) && h.stderr.includes("the eleventh"), "typing releases it");
+  live.setWakes(PID, 5);
+  status();
+  await hook("start", { source: "startup" }).done;
+  assert(live.readWakes(PID) === 0, "control: a real start resets the count");
   clearTaint();
 
   console.log("9. one session only");

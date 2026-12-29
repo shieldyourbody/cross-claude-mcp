@@ -600,7 +600,7 @@ def emit_deny(rule):
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
-        "permissionDecisionReason": f"teammate-turn-guard: {rule} is blocked in a turn started by a teammate's message; needs R",
+        "permissionDecisionReason": f"teammate-turn-guard: {rule} is blocked in a turn started by a teammate's message; the user has to type the request themselves",
     }}))
 
 

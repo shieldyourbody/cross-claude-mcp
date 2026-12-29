@@ -667,6 +667,7 @@ async function main() {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       serverKilled = false;
       connected = true;
+      publishStatus(); // now, not at the next tick: a waiting message can wake Claude within that second
       lastByteAt = Date.now();
       const reader = res.body.getReader();
       const decoder = new TextDecoder();

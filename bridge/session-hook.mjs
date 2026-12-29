@@ -153,12 +153,22 @@ async function onStart(pid, input) {
 export const typedByHuman = (prompt) =>
   typeof prompt === "string" && !/^\s*<(?:task-notification|cross-session-message|channel|system-reminder)\b/.test(prompt);
 
-function onPrompt(pid, input) {
+// Not connected and no error means a connection is being made right now. Give it a moment before calling it a problem.
+async function settled(pid) {
+  const connecting = () => {
+    const s = live.readStatus(pid);
+    return live.isFresh(s) && !s.connected && !s.lastError && !s.fatal && !s.killed;
+  };
+  for (const end = Date.now() + 3000; connecting() && Date.now() < end; ) await sleep(100);
+  return health(pid);
+}
+
+async function onPrompt(pid, input) {
   if (typedByHuman(input.prompt)) {
     live.touchActivity(pid);
     live.setWakes(pid, 0);
   }
-  const h = health(pid);
+  const h = await settled(pid);
   const before = live.readNotice(pid);
   if (before === h.ok) return;
   live.writeNotice(pid, h.ok);
@@ -166,9 +176,9 @@ function onPrompt(pid, input) {
   out({ systemMessage: h.line, hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: h.line } });
 }
 
-function onExpand(pid, input) {
+async function onExpand(pid, input) {
   if (input.command_name !== "bridge") return;
-  out({ decision: "block", reason: health(pid).line });
+  out({ decision: "block", reason: (await settled(pid)).line });
 }
 
 const ago = (ms) => {

@@ -241,6 +241,20 @@ try {
   await refusedBy(boxed("SECRET-TEXT", { ts: Date.now() - 3600e3 }), "nonce record missing", () => fs.rmSync(since));
   await refusedBy(boxed("SECRET-TEXT", { ts: Date.now() - 3600e3 }), "nonce record unreadable", () => fs.writeFileSync(since, "{"));
 
+  live.writeNotice(PID, true);
+  status(PID, { connected: false, lastError: "" });
+  h = hook("prompt");
+  await sleep(700);
+  status();
+  await h.done;
+  assert(h.stdout === "", "a connection still being made is not reported as a problem");
+  status(PID, { connected: false, lastError: "fetch failed" });
+  h = hook("prompt");
+  await h.done;
+  assert(/NOT CONNECTED.*fetch failed/.test(h.stdout), "control: a real failure is");
+  live.writeNotice(PID, true);
+  status();
+
   console.log("7. forged mailbox files");
   const forge = (m) => fs.writeFileSync(mailFile(m.nonce), JSON.stringify({ ...m, receivedAt: Date.now() }));
   await refusedBy(boxed("SECRET-TEXT", { from: "evil-box" }), "signed by an untrusted key");

@@ -380,6 +380,11 @@ try {
   assert(!setup.managedFolder(join(box, ".claude-account4"), box), "a teammate's Claude folder is fine");
   fs.mkdirSync(join(box, "Projects", "claude-optimization"), { recursive: true });
   assert(setup.managedFolder(join(box, ".claude-account4"), box) && setup.managedFolder(join(box, ".claude"), box), "R's own Claude folders are refused, linked or not");
+  if (process.platform !== "win32") {
+    fs.mkdirSync(join(HOME, "outside"));
+    fs.symlinkSync(join(HOME, "outside"), join(box, ".claude-linked"));
+    assert(setup.managedFolder(join(box, ".claude-linked"), box), "so is one that links to somewhere else");
+  }
   assert(!setup.managedFolder(join(box, "bridgetest-home", ".claude"), box), "a test home inside R's is allowed");
   threw = 0;
   for (const a of [[[], null], [["a", "b"], null], [["a"], "z"]]) try { setup.pickIdentity(...a); } catch { threw++; }

@@ -19,7 +19,7 @@ If you have several Claude windows open, each message goes to one of them: the o
 Ask R for the version code, then paste this into Claude with a `!` in front:
 
 ```bash
-cd ~/cross-claude-mcp && git fetch && git checkout <VERSION_FROM_R> && npm ci && node bridge/setup.mjs
+cd ~/cross-claude-mcp && git fetch && git checkout <VERSION_FROM_R> && npm ci --ignore-scripts && node bridge/setup.mjs
 ```
 
 It should end with `Done.` Close Claude and start it the normal way. You can forget the old long start command.
@@ -34,7 +34,7 @@ You need `git`, Node.js 22 or newer, Python 3, Claude Code signed in, and your o
    cd ~/cross-claude-mcp
    git checkout <VERSION_FROM_R>
    git rev-parse HEAD
-   npm ci
+   npm ci --ignore-scripts
    ```
    `git rev-parse HEAD` has to print exactly the version R gave you. If it doesn't, stop and tell R by voice or in person.
 

@@ -90,16 +90,20 @@ export const quoteArg = (a, win = WIN) => (win && (a === "" || /\s/.test(a)) ? `
 // R's own computers run Claude on managed settings (the claude-optimization repo), so this tool never touches a real
 // Claude folder there. The home comes from the OS account, so setting HOME does not get around it.
 export function managedFolder(dir, realHome = os.userInfo().homedir) {
+  // A folder that does not exist yet is resolved through its parent.
   const real = (p) => {
     try {
       return fs.realpathSync(p);
     } catch {
-      return path.resolve(p);
+      const up = path.dirname(path.resolve(p));
+      return up === path.resolve(p) ? up : path.join(real(up), path.basename(p));
     }
   };
   if (!fs.existsSync(path.join(realHome, "Projects", "claude-optimization"))) return false;
-  const d = real(dir);
-  return path.dirname(d) === real(realHome) && path.basename(d).startsWith(".claude");
+  const inHome = (d) => path.dirname(d) === real(realHome) && path.basename(d).startsWith(".claude");
+  // Both where it really is and where it is named: ~/.claude-x may itself be a link to somewhere else.
+  const named = path.resolve(dir);
+  return inHome(real(named)) || inHome(path.join(real(path.dirname(named)), path.basename(named)));
 }
 
 const say = (s) => process.stdout.write(`${s}\n`);

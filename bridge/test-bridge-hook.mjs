@@ -194,6 +194,12 @@ try {
   console.log("5. sent while Claude was closed");
   await b.off();
   assert(/NOT CONNECTED/.test(health(PID).line), "status is gone after exit");
+  auth401 = true;
+  b = await bridge();
+  assert(await until(() => /does not accept this computer's key/.test(health(PID).line), 12000), "a key the server has never accepted is named as the reason from the first try");
+  auth401 = false;
+  assert(await until(() => health(PID).ok, 15000), "and it connects by itself once the server knows the key");
+  await b.off();
   // The nonce record must predate the message for a late one to be believed.
   const since = join(STATE, "live", "seen", "since.json");
   fs.writeFileSync(since, JSON.stringify({ at: Date.now() - 5 * 3600e3 }));

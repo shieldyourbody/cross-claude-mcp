@@ -523,7 +523,7 @@ async function main() {
     }
   };
 
-  // One attempt. Returns true when the cursor is set; the caller retries with backoff.
+  // One attempt. Throws the server's own error, which is what the user is shown; the caller retries with backoff.
   const initCursor = async () => {
     try {
       let max = 0;
@@ -547,10 +547,9 @@ async function main() {
       cursor = max;
       cursorReady = true;
       if (!NO_INBOX) await backfillInbox();
-      return true;
     } catch (e) {
       log(`initial cursor fetch failed: ${e.message}`);
-      return false;
+      throw e;
     }
   };
 
@@ -633,9 +632,8 @@ async function main() {
     let reason = "stream ended";
     try {
       if (!cursorReady) {
-        const ok = await initCursor();
+        await initCursor();
         if (myGen !== gen) return;
-        if (!ok) throw new Error("initial cursor unavailable");
       }
       const qs = new URLSearchParams({
         channels: [...channels].join(","),

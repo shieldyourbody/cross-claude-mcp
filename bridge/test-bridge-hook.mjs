@@ -218,7 +218,8 @@ try {
 
   console.log("6. late messages: every doubtful case is dropped");
   status();
-  const refusedBy = async (m, label, prep = () => {}) => {
+  assert(health(PID).ok && /NOT CONNECTED\. It stopped running/.test(health(PID, { now: Date.now() + 31000 }).line), "a bridge that froze 30 seconds ago is not called connected");
+  const refusedBy =async (m, label, prep = () => {}) => {
     live.putMessage(m);
     prep(m);
     const w = hook("wait");

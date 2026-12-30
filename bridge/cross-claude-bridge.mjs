@@ -315,6 +315,8 @@ async function main() {
   // The deny list is checked again each time.
   const syncRooms = async () => {
     if (!LIVE) return;
+    // A list that just arrived can turn a channel joined at start into a team channel, which this session may not use.
+    for (const ch of [...channels]) if (teamRefusal(ch)) channels.delete(ch);
     const notes = [];
     for (const { name, id } of live.savedRooms(PROJECT)) {
       let why = teamRefusal(name) ? "this project may not use team rooms" : null;

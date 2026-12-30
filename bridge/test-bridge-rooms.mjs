@@ -72,7 +72,7 @@ const halt = () => new Promise((r) => { server.once("exit", r); server.kill("SIG
 const envOf = (n) => ({ ...BASE, HOME: home[n], CLAUDE_CONFIG_DIR: WIRED, ...cfg(n) });
 
 const clients = new Set(), hooks = new Set();
-const open = async (n, dir) => {
+const open = async (n, dir, wait = true) => {
   const c = new Client({ name: "t", version: "1" }, { capabilities: {} });
   await c.connect(new StdioClientTransport({
     command: "node", args: ["--import", LOADER, path.join(REPO, "bridge", "cross-claude-bridge.mjs")], cwd: path.join(home[n], dir), stderr: "ignore",
@@ -80,7 +80,7 @@ const open = async (n, dir) => {
   }));
   clients.add(c);
   const call = async (name, args = {}) => (await c.callTool({ name, arguments: args })).content[0].text;
-  if (!(await until(async () => /connected: true/.test(await call("delivery_status"))))) throw new Error(`${n} did not connect`);
+  if (wait && !(await until(async () => /connected: true/.test(await call("delivery_status"))))) throw new Error(`${n} did not connect`);
   return { call, close: async () => { clients.delete(c); await c.close(); await sleep(200); } };
 };
 // The fixture names the guard by a path inside the repo, so the hook runs there.
@@ -104,6 +104,17 @@ const wake = async (n, text, ms = 15000) => {
 
 try {
   await serve(roster(1, TEAM));
+  console.log("A session the bridge can't identify");
+  const lone = await open("ann-pc", "launch", false);
+  ok(await until(() => t.loadTrusted(cfg("ann-pc"))["ben-mac"] && live.readStatus(process.pid, cfg("ann-pc"))?.channels.length === 0), "leaves the shared room once the list makes it a team room", JSON.stringify(live.readStatus(process.pid, cfg("ann-pc"))));
+  const refusedRoom = await lone.call("join_room", { name: "nowhere" });
+  ok(/session id is unknown/.test(refusedRoom) && !/nowhere/.test(await lone.call("list_rooms")), "can't make or join a room", refusedRoom);
+  await lone.close();
+  for (const n of TEAM) {
+    fs.mkdirSync(path.join(home[n], ".claude", "sessions"), { recursive: true });
+    fs.writeFileSync(path.join(home[n], ".claude", "sessions", `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: SID[n] }));
+  }
+
   console.log("Colleagues, known only from the team list");
   let ann = await open("ann-pc", "launch");
   let ben = await open("ben-mac", "launch");
@@ -203,6 +214,11 @@ try {
   ok(await until(() => live.listMailbox(cfg("ann-pc")).some((m) => t.parseEnvelope(m.envelope).p.body === "PING 21.")) && !(await wake("ann-pc", "PING 21.", 4000)), "the other side stays stopped");
 
   console.log("Someone leaves the team");
+  const online = async () => /connected: true/.test(await ann.call("delivery_status"));
+  await halt();
+  await until(async () => !(await online()));
+  await serve("");
+  ok((await until(online, 45000)) && t.loadTrusted(cfg("ann-pc"))["ben-mac"], "a server without a list changes nothing: the last one stays in use");
   await halt();
   await serve(roster(2, ["ann-pc"]));
   ok(await until(async () => !t.loadTrusted(cfg("ann-pc"))["ben-mac"], 45000), "a new list reaches a running session when it reconnects");
@@ -216,4 +232,4 @@ try {
   fs.rmSync(ROOT, { recursive: true, force: true });
 }
 console.log(`\n${passed} passed, ${failed} failed`);
-process.exit(failed || passed < 33 ? 1 : 0);
+process.exit(failed || passed < 36 ? 1 : 0);

@@ -84,6 +84,18 @@ const open = async (n, dir, wait = true, extra = {}) => {
   if (wait && !(await until(async () => /connected: true/.test(await call("delivery_status"))))) throw new Error(`${n} did not connect`);
   return { call, close: async () => { clients.delete(c); await c.close(); await sleep(200); } };
 };
+// The same server, except that requests for one path wait until go() is called.
+const waiting = async (url) => {
+  const held = [];
+  let open_ = false;
+  const s = http.createServer((q, a) => {
+    const pass = () => q.pipe(http.request({ host: "127.0.0.1", port, path: q.url, method: q.method, headers: q.headers }, (r) => { a.writeHead(r.statusCode, r.headers); r.pipe(a); }).on("error", () => a.destroy()));
+    if (q.url === url && !open_) held.push(pass);
+    else pass();
+  });
+  await new Promise((r) => s.listen(0, "127.0.0.1", r));
+  return { held, env: { CROSS_CLAUDE_URL: `http://127.0.0.1:${s.address().port}` }, go: () => { open_ = true; for (const p of held) p(); }, stop: () => { s.closeAllConnections(); s.close(); } };
+};
 // The fixture names the guard by a path inside the repo, so the hook runs there.
 const hook = (n, event, input = {}) => {
   const c = spawn(process.execPath, ["--import", LOADER, path.join(REPO, "bridge", "session-hook.mjs"), event], { cwd: REPO, env: envOf(n), stdio: ["pipe", "pipe", "pipe"] });
@@ -194,6 +206,33 @@ try {
   const left = await line("ann-pc");
   ok(/listening on #team-syb\./.test(left) && !/bagby/.test(left), "and it stays left after a restart", left);
 
+  await ann.call("join_room", { name: "bagby launch" });
+  await ann.close();
+  const slow = await waiting("/api/rooms/team-bagby-launch");
+  ann = await open("ann-pc", "launch", false, slow.env);
+  ok(await until(() => slow.held.length), "(the bridge is asking whether the room is still the same)");
+  ok(/Left #team-bagby-launch/.test(await ann.call("leave_room", { name: "bagby launch" })), "the user leaves the room at that very moment");
+  slow.go();
+  await until(async () => /connected: true/.test(await ann.call("delivery_status")));
+  await sleep(1500);
+  const after = live.readStatus(process.pid, annEnv).channels.join();
+  ok(after === "team-syb", "and the late answer doesn't put the session back in", after);
+  await ann.close();
+  slow.stop();
+  ann = await open("ann-pc", "launch");
+
+  console.log("A message that was dropped");
+  // Unsigned, with ben's own server key: the server takes it, ann's computer drops it.
+  const raw = await fetch(`http://127.0.0.1:${port}/api/messages`, {
+    method: "POST", headers: { Authorization: `Bearer ${t.readBearer("ben-mac", cfg("ben-mac"), home["ben-mac"])}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ channel: "team-syb", sender: "ben-mac", content: "UNSIGNED" }),
+  }).then((r) => r.json());
+  const later = Number(/Sent #(\d+)/.exec(await ben.call("send", { to: "#team-syb", message: "AFTER-IT" }))[1]);
+  ok(raw.id < later && (await wake("ann-pc", "AFTER-IT")), "one message is dropped, the next is shown");
+  const who = (id) => ben.call("who_has_seen", { channel: "team-syb", message_id: id });
+  ok(await until(async () => /Shown to ann-pc/.test(await who(later)), 15000), "the sender is told the second was shown");
+  ok(/Not shown yet to ann-pc/.test(await who(raw.id)), "and that the dropped one was not");
+
   console.log("Two Claudes answering each other with nobody typing");
   await ben.close();
   ben = await open("ben-mac", "other");
@@ -227,17 +266,11 @@ try {
   await serve("");
   ok((await until(online, 45000)) && t.loadTrusted(cfg("ann-pc"))["ben-mac"], "a server without a list changes nothing: the last one stays in use");
   await ann.close();
-  // The same server, except that asking for the list never gets an answer.
-  const deaf = http.createServer((q, a) => {
-    if (q.url === "/api/roster") return;
-    q.pipe(http.request({ host: "127.0.0.1", port, path: q.url, method: q.method, headers: q.headers }, (r) => { a.writeHead(r.statusCode, r.headers); r.pipe(a); }).on("error", () => a.destroy()));
-  });
-  await new Promise((r) => deaf.listen(0, "127.0.0.1", r));
-  ann = await open("ann-pc", "launch", false, { CROSS_CLAUDE_URL: `http://127.0.0.1:${deaf.address().port}`, BRIDGE_API_TIMEOUT_MS: "1500" });
+  const deaf = await waiting("/api/roster");
+  ann = await open("ann-pc", "launch", false, { ...deaf.env, BRIDGE_API_TIMEOUT_MS: "1500" });
   ok((await until(online, 12000)) && t.loadTrusted(cfg("ann-pc"))["ben-mac"], "a server that never answers about the list doesn't keep the bridge from connecting");
   await ann.close();
-  deaf.closeAllConnections();
-  deaf.close();
+  deaf.stop();
   ann = await open("ann-pc", "launch");
   await halt();
   await serve(roster(2, ["ann-pc"]));
@@ -252,4 +285,4 @@ try {
   fs.rmSync(ROOT, { recursive: true, force: true });
 }
 console.log(`\n${passed} passed, ${failed} failed`);
-process.exit(failed || passed < 35 ? 1 : 0);
+process.exit(failed || passed < 42 ? 1 : 0);

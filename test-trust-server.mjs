@@ -473,9 +473,9 @@ const main = async () => {
     // Four keys share the work, because one key may make only 5 new rooms a day (test-rooms.mjs).
     const capStatuses = [];
     for (let i = 1; i <= 19; i += 1) {
-      capStatuses.push((await req('POST', '/api/messages', { token: `tok-r${Math.floor((i - 1) / 5)}`, body: { channel: `team-r${i}`, sender: "r-room", content: "x" } })).status);
+      capStatuses.push((await req('POST', `/api/rooms/team-r${i}`, { token: `tok-r${Math.floor((i - 1) / 5)}`, body: {} })).status);
     }
-    const over = await req('POST', '/api/messages', { token: TOK_A, body: { channel: "team-r20", sender: "r-room", content: "x" } });
+    const over = await req('POST', '/api/rooms/team-r20', { token: TOK_A, body: {} });
     const again = await req('POST', '/api/messages', { token: TOK_A, body: { channel: "team-r1", sender: "r-room", content: "y" } });
     const cap = assert(capStatuses.every((x) => x === 200) && over.status === 409 && over.json?.error === "room_cap" && again.status === 200,
       `R13. room cap: 20 team rooms OK, the 21st refused 409 room_cap, an existing room still posts (got ${capStatuses.filter((x) => x !== 200).length} non-200, over=${over.status}, again=${again.status})`);
@@ -490,7 +490,7 @@ const main = async () => {
     await new Promise((r) => setTimeout(r, 300));
     const roomLogs = scopeStderr();
     const nl = assert(roomLogs.includes('[SCOPE] new_room key=host-r0 room=team-r1') && roomLogs.includes('[SCOPE] room_cap key=host-a') && !roomLogs.includes('new_room key=host-a room=team-r20'),
-      'R15. first post to a new room logs [SCOPE] new_room; the cap refusal logs [SCOPE] room_cap');
+      'R15. making a room logs [SCOPE] new_room; the cap refusal logs [SCOPE] room_cap');
     passed += nl.passed ? 1 : 0;
     failed += nl.passed ? 0 : 1;
 

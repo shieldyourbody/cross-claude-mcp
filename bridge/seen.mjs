@@ -1,7 +1,9 @@
 // Tells a sender whose Claude has been shown a message. Shown is not read, and never agreement to anything.
 // Pure text from the server's rows, so no model guesses at it.
-// row: {instance_id, last_seen_id, updated_at, status}. Someone who hasn't been in the room for a week no longer counts:
+// row: {instance_id, shown, updated_at, status}, for one message. Someone who hasn't been in the room for a week no longer counts:
 // the server keeps messages for a week.
+import { isInstanceName } from "../scope-match.mjs";
+
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
 // Postgres rows arrive as ISO text, SQLite rows as "YYYY-MM-DD HH:MM:SS" in UTC.
@@ -10,9 +12,10 @@ export const rowTime = (s) => {
   return Date.parse(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(t) ? `${t.replace(" ", "T")}Z` : t);
 };
 
-export function sortSeen(rows, id, self, now = Date.now()) {
-  const others = (rows ?? []).filter((r) => r.instance_id !== self && now - rowTime(r.updated_at) < WEEK_MS);
-  const has = (r) => Number(r.last_seen_id) >= id;
+// A name that isn't a plain session name is never repeated: this text reaches Claude without the marks a message gets.
+export function sortSeen(rows, self, now = Date.now()) {
+  const others = (rows ?? []).filter((r) => isInstanceName(r.instance_id) && r.instance_id !== self && now - rowTime(r.updated_at) < WEEK_MS);
+  const has = (r) => r.shown === true;
   return {
     seen: others.filter(has).map((r) => r.instance_id),
     waiting: others.filter((r) => !has(r) && r.status === "online").map((r) => r.instance_id),

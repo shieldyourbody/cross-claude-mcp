@@ -66,7 +66,10 @@ const PERMANENT_ROOMS = ["team-syb"];
 async function cleanRooms(db, keyScopes) {
   let failed = false;
   try {
-    const keep = new Set([...PERMANENT_ROOMS, ...(process.env.CROSS_CLAUDE_HOLD_ROOMS || "").split(",").map((r) => r.trim())]);
+    const hold = (process.env.CROSS_CLAUDE_HOLD_ROOMS || "").split(",").filter((r) => r.trim()).map((r) => [r.trim(), normalizeChannelName(r)]);
+    const wrong = hold.filter(([, n]) => !isTeamRoom(n)).map(([r]) => r);
+    if (wrong.length) throw new Error(`not a room name in CROSS_CLAUDE_HOLD_ROOMS: ${wrong.join(", ")}; nothing deleted`);
+    const keep = new Set([...PERMANENT_ROOMS, ...hold.map(([, n]) => n)]);
     for (const s of keyScopes.values()) for (const c of s.channels) keep.add(c);
     const idle = (await db.idleChannels(ROOM_IDLE_DAYS)).filter((n) => isTeamRoom(n) && !keep.has(n));
     if (idle.length > ROOM_MAX_DELETE) {
@@ -522,6 +525,8 @@ li{margin:4px 0}</style></head>
 
   await runCleanup();
   const cleanupInterval = setInterval(runCleanup, CLEANUP_INTERVAL_MS);
+  // The room every teammate starts in. Nobody else can make a team room by writing to it.
+  if (keyScopes.size) for (const r of PERMANENT_ROOMS) await db.createChannel(r, null);
   await cleanRooms(db, keyScopes);
   const roomInterval = setInterval(() => void cleanRooms(db, keyScopes), 24 * CLEANUP_INTERVAL_MS);
 

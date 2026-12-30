@@ -13,6 +13,12 @@ export function isTeamRoom(name) {
   return typeof name === "string" && TEAM_ROOM_RE.test(name);
 }
 
+// Session names from other people are shown to Claude outside the marked message text, so they can only be a short id.
+export const INSTANCE_MAX = 64;
+export function isInstanceName(name) {
+  return typeof name === "string" && name.length <= INSTANCE_MAX && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name);
+}
+
 // allowed: a Set or an Array of scope entries (exact names and/or TEAM_PATTERN).
 export function channelAllowed(allowed, name) {
   if (typeof name !== "string" || name.length === 0 || name.includes("*") || name.startsWith("dm-")) return false;

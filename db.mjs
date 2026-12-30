@@ -4,6 +4,7 @@
  */
 
 import { randomUUID } from "crypto";
+import { isTeamRoom } from "./scope-match.mjs";
 import { messageEvents } from "./message-events.mjs";
 import { requestContext } from "./request-context.mjs";
 
@@ -61,9 +62,15 @@ const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS seen_marks (
     channel TEXT NOT NULL,
     instance_id TEXT NOT NULL,
-    last_seen_id INTEGER NOT NULL,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (channel, instance_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS seen_messages (
+    channel TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    PRIMARY KEY (message_id, instance_id)
   );
 
   CREATE TABLE IF NOT EXISTS room_audit (
@@ -199,8 +206,18 @@ class SqliteDB {
     return this.db.prepare(`SELECT * FROM channels WHERE name = ?`).get(name) ?? null;
   }
 
-  roomsCreatedToday(keyId) {
-    return this.db.prepare(`SELECT COUNT(*) AS n FROM channels WHERE created_by = ? AND created_at > datetime('now', '-1 day')`).get(keyId).n;
+  // Finds a team room or makes it. The limits are checked and the room is made in one step, so a burst can't pass them.
+  // {room_id, created}, or {refused: "room_cap" | "room_limit"}.
+  openTeamRoom(name, keyId, { cap, perDay }) {
+    return this.db.transaction(() => {
+      const room = this.getChannel(name);
+      if (room) return { room_id: room.room_id, created: false };
+      if (this.db.prepare(`SELECT name FROM channels`).all().filter((c) => isTeamRoom(c.name)).length >= cap) return { refused: "room_cap" };
+      const today = this.db.prepare(`SELECT COUNT(*) AS n FROM channels WHERE created_by = ? AND created_at > datetime('now', '-1 day')`).get(keyId).n;
+      if (keyId && today >= perDay) return { refused: "room_limit" };
+      this.createChannel(name, null, keyId);
+      return { room_id: this.getChannel(name).room_id, created: true };
+    })();
   }
 
   idleChannels(maxIdleDays) {
@@ -358,24 +375,30 @@ class SqliteDB {
   }
 
   // The highest message id a session of this instance has shown its Claude. Never goes down.
-  setSeen(channel, instanceId, id) {
-    this.db.prepare(`
-      INSERT INTO seen_marks (channel, instance_id, last_seen_id, updated_at)
-      SELECT ?, ?, MIN(?, COALESCE(MAX(id), 0)), datetime('now') FROM messages WHERE channel = ?
-      ON CONFLICT(channel, instance_id) DO UPDATE SET
-        last_seen_id = MAX(seen_marks.last_seen_id, excluded.last_seen_id), updated_at = datetime('now')
-    `).run(channel, instanceId, id, channel);
+  // Records that instanceId is in the room and was shown these messages. Ids that are not messages of this room are
+  // ignored. False when there is no such room.
+  setSeen(channel, instanceId, ids) {
+    return this.db.transaction(() => {
+      if (!this.getChannel(channel)) return false;
+      this.db.prepare(`INSERT INTO seen_marks (channel, instance_id, updated_at) VALUES (?, ?, datetime('now'))
+        ON CONFLICT(channel, instance_id) DO UPDATE SET updated_at = datetime('now')`).run(channel, instanceId);
+      const add = this.db.prepare(`INSERT OR IGNORE INTO seen_messages (channel, instance_id, message_id) SELECT channel, ?, id FROM messages WHERE id = ? AND channel = ?`);
+      for (const id of ids) add.run(instanceId, id, channel);
+      return true;
+    })();
   }
 
-  listSeen(channel) {
+  // Everyone in the room, and whether each was shown message id.
+  listSeen(channel, id) {
     return this.db.prepare(`
-      SELECT s.instance_id, s.last_seen_id, s.updated_at, COALESCE(i.status, 'offline') AS status
+      SELECT s.instance_id, s.updated_at, COALESCE(i.status, 'offline') AS status,
+        EXISTS (SELECT 1 FROM seen_messages m WHERE m.message_id = ? AND m.instance_id = s.instance_id AND m.channel = s.channel) AS shown
       FROM seen_marks s LEFT JOIN instances i ON i.instance_id = s.instance_id WHERE s.channel = ? ORDER BY s.instance_id
-    `).all(channel);
+    `).all(id, channel).map((r) => ({ ...r, shown: !!r.shown }));
   }
 
   removeSeen(channel, instanceId) {
-    this.db.prepare(`DELETE FROM seen_marks WHERE channel = ? AND instance_id = ?`).run(channel, instanceId);
+    for (const t of ["seen_marks", "seen_messages"]) this.db.prepare(`DELETE FROM ${t} WHERE channel = ? AND instance_id = ?`).run(channel, instanceId);
   }
 
   // Audits and deletes one room with everything in it, only if it is still unused for maxIdleDays at that moment.
@@ -387,7 +410,7 @@ class SqliteDB {
         SELECT room_id, name, created_by, created_at, CASE WHEN message_count > 0 THEN last_active_at END, message_count, first_message_id, last_message_id
         FROM channels WHERE name = ?`).run(name);
       this.db.prepare(`UPDATE messages SET in_reply_to = NULL WHERE in_reply_to IN (SELECT id FROM messages WHERE channel = ?)`).run(name);
-      for (const t of ["messages", "seen_marks", "read_cursors"]) this.db.prepare(`DELETE FROM ${t} WHERE channel = ?`).run(name);
+      for (const t of ["seen_messages", "messages", "seen_marks", "read_cursors"]) this.db.prepare(`DELETE FROM ${t} WHERE channel = ?`).run(name);
       this.db.prepare(`DELETE FROM channels WHERE name = ?`).run(name);
       return true;
     })();
@@ -506,9 +529,30 @@ class PostgresDB {
     return (await this.pool.query(`SELECT * FROM channels WHERE name = $1`, [name])).rows[0] ?? null;
   }
 
-  async roomsCreatedToday(keyId) {
-    const r = await this.pool.query(`SELECT COUNT(*)::int AS n FROM channels WHERE created_by = $1 AND created_at > NOW() - INTERVAL '1 day'`, [keyId]);
-    return r.rows[0].n;
+  // As above; the lock makes room openings wait for each other.
+  async openTeamRoom(name, keyId, { cap, perDay }) {
+    const c = await this.pool.connect();
+    try {
+      await c.query("BEGIN");
+      await c.query("SELECT pg_advisory_xact_lock(hashtext('open-team-room'))");
+      const r = await (async () => {
+        const find = async () => (await c.query(`SELECT room_id FROM channels WHERE name = $1`, [name])).rows[0];
+        const room = await find();
+        if (room) return { room_id: room.room_id, created: false };
+        if ((await c.query(`SELECT name FROM channels`)).rows.filter((x) => isTeamRoom(x.name)).length >= cap) return { refused: "room_cap" };
+        const today = (await c.query(`SELECT COUNT(*)::int AS n FROM channels WHERE created_by = $1 AND created_at > NOW() - INTERVAL '1 day'`, [keyId])).rows[0].n;
+        if (keyId && today >= perDay) return { refused: "room_limit" };
+        const made = await c.query(`INSERT INTO channels (name, last_active_at, room_id, created_by) VALUES ($1, NOW(), $2, $3) ON CONFLICT (name) DO NOTHING`, [name, randomUUID(), keyId]);
+        return { room_id: (await find()).room_id, created: made.rowCount > 0 };
+      })();
+      await c.query("COMMIT");
+      return r;
+    } catch (e) {
+      await c.query("ROLLBACK").catch(() => {});
+      throw e;
+    } finally {
+      c.release();
+    }
   }
 
   async idleChannels(maxIdleDays) {
@@ -688,25 +732,30 @@ class PostgresDB {
   }
 
   // The highest message id a session of this instance has shown its Claude. Never goes down.
-  async setSeen(channel, instanceId, id) {
-    await this.pool.query(`
-      INSERT INTO seen_marks (channel, instance_id, last_seen_id, updated_at)
-      SELECT $1::text, $2::text, LEAST($3::int, COALESCE(MAX(id), 0)), NOW() FROM messages WHERE channel = $1::text
-      ON CONFLICT(channel, instance_id) DO UPDATE SET
-        last_seen_id = GREATEST(seen_marks.last_seen_id, EXCLUDED.last_seen_id), updated_at = NOW()
-    `, [channel, instanceId, id]);
+  // As above, in one statement. The row lock makes a deletion of the room wait, or this one find no room.
+  async setSeen(channel, instanceId, ids) {
+    const r = await this.pool.query(`
+      WITH room AS (SELECT name FROM channels WHERE name = $1 FOR KEY SHARE),
+        mark AS (INSERT INTO seen_marks (channel, instance_id, updated_at) SELECT name, $2::text, NOW() FROM room
+          ON CONFLICT (channel, instance_id) DO UPDATE SET updated_at = NOW()),
+        ids AS (INSERT INTO seen_messages (channel, instance_id, message_id)
+          SELECT room.name, $2::text, m.id FROM room JOIN messages m ON m.channel = room.name WHERE m.id = ANY($3::int[]) ON CONFLICT DO NOTHING)
+      SELECT name FROM room
+    `, [channel, instanceId, ids]);
+    return r.rowCount > 0;
   }
 
-  async listSeen(channel) {
+  async listSeen(channel, id) {
     const result = await this.pool.query(`
-      SELECT s.instance_id, s.last_seen_id, s.updated_at, COALESCE(i.status, 'offline') AS status
+      SELECT s.instance_id, s.updated_at, COALESCE(i.status, 'offline') AS status,
+        EXISTS (SELECT 1 FROM seen_messages m WHERE m.message_id = $2 AND m.instance_id = s.instance_id AND m.channel = s.channel) AS shown
       FROM seen_marks s LEFT JOIN instances i ON i.instance_id = s.instance_id WHERE s.channel = $1 ORDER BY s.instance_id
-    `, [channel]);
+    `, [channel, id]);
     return result.rows;
   }
 
   async removeSeen(channel, instanceId) {
-    await this.pool.query(`DELETE FROM seen_marks WHERE channel = $1 AND instance_id = $2`, [channel, instanceId]);
+    for (const t of ["seen_marks", "seen_messages"]) await this.pool.query(`DELETE FROM ${t} WHERE channel = $1 AND instance_id = $2`, [channel, instanceId]);
   }
 
   // Audits and deletes one room with everything in it, only if it is still unused for maxIdleDays at that moment.
@@ -721,7 +770,7 @@ class PostgresDB {
         SELECT room_id, name, created_by, created_at, CASE WHEN message_count > 0 THEN last_active_at END, message_count, first_message_id, last_message_id
         FROM channels WHERE name = $1`, [name]);
         await c.query(`UPDATE messages SET in_reply_to = NULL WHERE in_reply_to IN (SELECT id FROM messages WHERE channel = $1)`, [name]);
-        for (const t of ["messages", "seen_marks", "read_cursors"]) await c.query(`DELETE FROM ${t} WHERE channel = $1`, [name]);
+        for (const t of ["seen_messages", "messages", "seen_marks", "read_cursors"]) await c.query(`DELETE FROM ${t} WHERE channel = $1`, [name]);
         await c.query(`DELETE FROM channels WHERE name = $1`, [name]);
       }
       await c.query("COMMIT");

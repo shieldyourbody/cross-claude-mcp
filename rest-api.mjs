@@ -13,7 +13,7 @@ import { STALE_THRESHOLD_SECONDS } from "./tools.mjs";
 import { normalizeChannelName } from "./db.mjs";
 import { messageEvents } from "./message-events.mjs";
 import { scopeRefuse, scopeSeenAllowed, scopeSendAllowed, nameBound, SCOPE_CONTENT_MAX } from "./scope-guard.mjs";
-import { channelAllowed, isTeamRoom, TEAM_PATTERN, TEAM_ROOM_CAP } from "./scope-match.mjs";
+import { channelAllowed, isInstanceName, isTeamRoom, TEAM_PATTERN, TEAM_ROOM_CAP } from "./scope-match.mjs";
 
 // Gate 6: scoped (teammate) keys. server.mjs sets req.scope to {channels: Set, prefix} or null when unscoped.
 // Fail closed: a scoped key reaches only the routes below; every other route is 403.
@@ -34,6 +34,8 @@ const SCOPED_ROUTES = [
   ["GET", /^\/instances$/],
 ];
 const NEW_ROOMS_PER_DAY = 5;
+const SEEN_IDS_MAX = 100;
+const isMessageId = (n) => Number.isInteger(n) && n > 0 && n <= 2147483647;
 const inScope = (req, channel) => !req.scope || channelAllowed(req.scope.channels, channel);
 const filterScope = (req, rows, field) => (req.scope ? rows.filter((row) => channelAllowed(req.scope.channels, row[field])) : rows);
 const denyScope = (req, res) => scopeRefuse(req, res, "out_of_scope", 403);
@@ -50,17 +52,6 @@ export function createRestRouter(db) {
     if (!req.scope.channels.has(TEAM_PATTERN)) return exact;
     const rooms = (await db.listChannels()).map((c) => c.name).filter(isTeamRoom);
     return [...new Set([...exact, ...rooms])];
-  };
-  // Makes sure a channel exists. Returns null, or why a new team room was refused.
-  const openRoom = async (req, name) => {
-    if (isTeamRoom(name) && !(await db.getChannel(name))) {
-      const rooms = (await db.listChannels()).filter((c) => isTeamRoom(c.name));
-      if (rooms.length >= TEAM_ROOM_CAP) return { reason: "room_cap", status: 409 };
-      if (req.keyId && (await db.roomsCreatedToday(req.keyId)) >= NEW_ROOMS_PER_DAY) return { reason: "room_limit", status: 429 };
-      console.error(`[SCOPE] new_room key=${req.keyId} room=${name}`);
-    }
-    await db.createChannel(name, null, req.keyId ?? null);
-    return null;
   };
   router.use((req, res, next) => {
     if (!req.scope) return next();
@@ -82,7 +73,8 @@ export function createRestRouter(db) {
       const { instance_id, description } = req.body;
       if (!instance_id) return res.status(400).json({ error: "instance_id is required" });
       if (req.scope && !nameBound(req.scope, instance_id)) return denyScope(req, res);
-      await db.registerInstance(instance_id, description || null, null);
+      // A teammate's own description is not kept: other people's sessions could be shown it as if it were a fact.
+      await db.registerInstance(instance_id, (!req.scope && description) || null, null);
       res.json({ ok: true, instance_id });
     } catch (e) { next(e); }
   });
@@ -103,6 +95,7 @@ export function createRestRouter(db) {
       if (!name) return res.status(400).json({ error: "name is required" });
       const normalized = normalizeChannelName(name);
       if (!normalized) return res.status(400).json({ error: `Invalid channel name "${name}"` });
+      if (isTeamRoom(normalized) && !(await db.getChannel(normalized))) return res.status(400).json({ error: "team rooms are made with POST /rooms/:name" });
       await db.createChannel(normalized, description || null);
       res.json({ ok: true, channel: normalized });
     } catch (e) { next(e); }
@@ -143,13 +136,18 @@ export function createRestRouter(db) {
         if (Buffer.byteLength(String(content)) > SCOPE_CONTENT_MAX) return scopeRefuse(req, res, "payload_too_large", 413);
         if (!scopeSendAllowed(req.keyId)) return scopeRefuse(req, res, "rate_limited", 429);
       }
-      // team-* rooms (SG 2026-11-17): at most TEAM_ROOM_CAP server-wide; the first post to a new room is logged.
-      // Accepted caveats (SG): (1) the MCP create_channel tool (tools.mjs) is not capped; scoped teammate keys can
-      // never reach /mcp, so only R's unscoped keys can create rooms there. (2) Two concurrent first-posts to
-      // different new rooms can both pass the count check, so the cap can overshoot by one.
-      const no = await openRoom(req, normalized);
-      if (no) return scopeRefuse(req, res, no.reason, no.status);
-      const id = await db.sendMessage(normalized, sender, content, message_type, in_reply_to || null);
+      // A team room is only made by POST /rooms/:name, so writing to a deleted one can't bring it back.
+      const team = isTeamRoom(normalized);
+      const missing = async () => team && !(await db.getChannel(normalized));
+      if (await missing()) return res.status(404).json({ error: "no_such_room" });
+      if (!team) await db.createChannel(normalized, null, req.keyId ?? null);
+      let id;
+      try {
+        id = await db.sendMessage(normalized, sender, content, message_type, in_reply_to || null);
+      } catch (e) {
+        if (await missing()) return res.status(404).json({ error: "no_such_room" }); // deleted at this very moment
+        throw e;
+      }
       res.json({ ok: true, id: Number(id), channel: normalized, message_type });
     } catch (e) { next(e); }
   });
@@ -206,10 +204,11 @@ export function createRestRouter(db) {
       const { name } = req.params;
       if (!inScope(req, name)) return denyScope(req, res);
       if (!isTeamRoom(name)) return res.status(400).json({ error: "not a team room name" });
-      const existed = !!(await db.getChannel(name));
-      const no = await openRoom(req, name);
-      if (no) return scopeRefuse(req, res, no.reason, no.status);
-      res.json({ name, room_id: (await db.getChannel(name)).room_id, created: !existed });
+      // Not capped: rooms R's own unscoped keys make through the MCP tools (tools.mjs). Scoped keys never reach those.
+      const r = await db.openTeamRoom(name, req.keyId ?? null, { cap: TEAM_ROOM_CAP, perDay: NEW_ROOMS_PER_DAY });
+      if (r.refused) return scopeRefuse(req, res, r.refused, r.refused === "room_cap" ? 409 : 429);
+      if (r.created) console.error(`[SCOPE] new_room key=${req.keyId} room=${name}`);
+      res.json({ name, ...r });
     } catch (e) { next(e); }
   });
 
@@ -226,24 +225,26 @@ export function createRestRouter(db) {
     try {
       const { channel } = req.params;
       if (!inScope(req, channel)) return denyScope(req, res);
+      const id = Number(req.query.id);
+      if (!isMessageId(id)) return res.status(400).json({ error: "id must be a message id" });
       await db.markStaleOffline(STALE_THRESHOLD_SECONDS);
-      res.json({ seen: await db.listSeen(channel) });
+      res.json({ seen: await db.listSeen(channel, id) });
     } catch (e) { next(e); }
   });
 
-  // {instance_id, last_id} records it; {instance_id, left: true} removes it.
+  // {instance_id, shown: [ids]} records them (an empty list: just being in the room); {instance_id, left: true} removes it.
   router.post("/seen/:channel", async (req, res, next) => {
     try {
       const { channel } = req.params;
-      const { instance_id, last_id, left } = req.body ?? {};
+      const { instance_id, shown, left } = req.body ?? {};
       if (!inScope(req, channel)) return denyScope(req, res);
-      if (!instance_id || typeof instance_id !== "string") return res.status(400).json({ error: "instance_id is required" });
+      if (!isInstanceName(instance_id)) return res.status(400).json({ error: "instance_id must be a session name" });
       if (req.scope && !nameBound(req.scope, instance_id)) return denyScope(req, res);
       if (req.scope && !scopeSeenAllowed(req.keyId)) return scopeRefuse(req, res, "rate_limited", 429);
       if (left === true) await db.removeSeen(channel, instance_id);
       else {
-        if (!Number.isInteger(last_id) || last_id < 0 || last_id > 2147483647) return res.status(400).json({ error: "last_id must be a message id" });
-        await db.setSeen(channel, instance_id, last_id);
+        if (!Array.isArray(shown) || shown.length > SEEN_IDS_MAX || !shown.every(isMessageId)) return res.status(400).json({ error: `shown must be a list of at most ${SEEN_IDS_MAX} message ids` });
+        if (!(await db.setSeen(channel, instance_id, shown))) return res.status(404).json({ error: "no_such_room" });
       }
       res.json({ ok: true });
     } catch (e) { next(e); }

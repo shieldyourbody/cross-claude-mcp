@@ -35,7 +35,7 @@ import * as live from "./live-state.mjs";
 import { arm as armSession } from "./session-hook.mjs";
 import { applyRoster, rosterOn } from "./roster.mjs";
 import { describeSeen, sortSeen } from "./seen.mjs";
-import { isTeamRoom } from "../scope-match.mjs";
+import { isInstanceName, isTeamRoom } from "../scope-match.mjs";
 
 // Cross-claude live-delivery bridge (stdio MCP server, v0.4.0).
 // Holds ONE SSE connection to the server and pushes every new message into the session
@@ -313,7 +313,8 @@ async function main() {
   };
   // Before every connection: this project's saved rooms are joined, and each room is still the one that was joined.
   // The deny list is checked again each time.
-  const syncRooms = async () => {
+  // stale(): a newer connection attempt has taken over.
+  const syncRooms = async (stale) => {
     if (!LIVE) return;
     // A list that just arrived can turn a channel joined at start into a team channel, which this session may not use.
     for (const ch of [...channels]) if (teamRefusal(ch)) channels.delete(ch);
@@ -329,6 +330,9 @@ async function main() {
           if (e.status !== 403) throw e;
           why = "the server doesn't let this computer in";
         }
+        // The user may have left the room while the server was answering.
+        if (stale()) return;
+        if (!live.savedRooms(PROJECT).some((r) => r.name === name && r.id === id)) continue;
       }
       if (why) {
         notes.push(`Not in #${name}: ${why}.`);
@@ -709,7 +713,7 @@ async function main() {
     let reason = "stream ended";
     try {
       await refreshRoster();
-      await syncRooms();
+      await syncRooms(() => myGen !== gen);
       if (myGen !== gen) return;
       if (!channels.size) throw new Error("no channel to listen to");
       if (!cursorReady) {
@@ -792,35 +796,47 @@ async function main() {
     runStream(myGen, myCtl).catch((e) => log(`stream loop error: ${e.message}`));
   };
 
-  // Seen marks. Being in a room is reported as 0, a message once a session has really been handed it.
+  // Seen marks: which messages were really handed to this session, one by one. "Up to number N" would also claim the ones
+  // that were dropped, are still waiting, or came before this session joined. An empty list says only: in this room.
   // An older server has no such route (404), and then this stays quiet.
-  const shown = new Map(); // channel -> highest id shown in this session
-  const reported = new Map(); // channel -> highest id the server has
+  const shown = new Map(); // channel -> Set of ids shown in this session
+  const reported = new Map(); // channel -> Set of ids the server has
   let seenOff = false;
   let seenBusy = false;
   let seenRetryAt = 0;
   let seenWait = 1000;
   const noteShown = (ch, id) => {
-    if (id > (shown.get(ch) ?? -1)) shown.set(ch, id);
+    if (!shown.has(ch)) shown.set(ch, new Set());
+    shown.get(ch).add(id);
   };
   const seenPath = (ch) => `/api/seen/${encodeURIComponent(ch)}`;
   const knownRooms = new Set(); // rooms this session has seen to exist
   const SEEN_EVERY_MS = 10 * 1000;
   const lastSeenPost = new Map();
   const reportSeen = async () => {
-    if (seenOff || seenBusy || stopping || !connected || Date.now() < seenRetryAt) return;
+    if (seenOff || seenBusy || stopping || !connected || Date.now() < seenRetryAt || !isInstanceName(instanceId)) return;
     seenBusy = true;
     try {
-      if (LIVE) for (const s of live.listShown(sessionPid)) noteShown(s.channel, s.id);
+      if (LIVE) for (const s of live.listShown(sessionPid)) for (const id of s.ids) noteShown(s.channel, id);
       const trusted = loadTrusted();
-      for (const ch of channels) {
+      let gone = false;
+      for (const ch of [...channels]) {
         if (!isTeamChannel(trusted, ch)) continue;
-        const id = shown.get(ch) ?? 0;
-        if (id <= (reported.get(ch) ?? -1) || Date.now() - (lastSeenPost.get(ch) ?? 0) < SEEN_EVERY_MS) continue;
-        if (id > 0) lastSeenPost.set(ch, Date.now());
-        await api(seenPath(ch), { method: "POST", body: JSON.stringify({ instance_id: instanceId, last_id: id }) });
-        reported.set(ch, id);
+        const done = reported.get(ch);
+        const ids = [...(shown.get(ch) ?? [])].filter((id) => !done?.has(id)).slice(0, 100);
+        if ((done && !ids.length) || Date.now() - (lastSeenPost.get(ch) ?? 0) < SEEN_EVERY_MS) continue;
+        if (ids.length) lastSeenPost.set(ch, Date.now());
+        try {
+          await api(seenPath(ch), { method: "POST", body: JSON.stringify({ instance_id: instanceId, shown: ids }) });
+        } catch (e) {
+          if (e.code !== "no_such_room") throw e;
+          lastSeenPost.set(ch, Date.now());
+          if (ch !== BRIDGE_CHANNEL) gone = true;
+          continue;
+        }
+        if (channels.has(ch)) reported.set(ch, new Set([...(done ?? []), ...ids]));
       }
+      if (gone && LIVE) connectNow(); // the room was deleted: connecting again takes this session out of it and says so
       seenWait = 1000;
     } catch (e) {
       if (e.status === 404) seenOff = true;
@@ -837,7 +853,7 @@ async function main() {
     for (;;) {
       let r;
       try {
-        r = sortSeen((await api(seenPath(ch))).seen, id, instanceId);
+        r = sortSeen((await api(`${seenPath(ch)}?id=${id}`)).seen, instanceId);
       } catch (e) {
         log(`seen check failed: ${e.message}`);
         return null;
@@ -952,6 +968,10 @@ async function main() {
           `Sent #${r.id} to ${to}${LIVE && channels.has(channel) ? ". A reply will show up in this session by itself." : ""}${seenLine ? `\n${seenLine}` : ""}`
         );
       } catch (e) {
+        if (e.code === "no_such_room") {
+          knownRooms.delete(normChannel(to.slice(1)));
+          return textResult(`Send failed: there is no room ${to}. If nobody writes in a room for 30 days, it is deleted. If the user wants it, make it with join_room.`);
+        }
         return textResult(`Send failed: ${e.message}`);
       }
     }
@@ -977,9 +997,11 @@ async function main() {
     try {
       const data = await api("/api/instances");
       const rows = [...(data.instances || [])].sort((a, b) => (b.status === "online") - (a.status === "online"));
-      const lines = rows.map(
-        (i) => `${i.instance_id} — ${i.status} — ${i.last_seen} — ${i.description}${i.instance_id === instanceId ? " (you)" : ""}`
+      // Names and states only: a description is text its owner wrote, and this answer has no marks a message would get.
+      const lines = rows.filter((i) => isInstanceName(i.instance_id)).map(
+        (i) => `${i.instance_id} — ${i.status === "online" ? "online" : "offline"}${i.instance_id === instanceId ? " (you)" : ""}`
       );
+      if (lines.length < rows.length) lines.push(`(${rows.length - lines.length} left out: not a valid session name)`);
       lines.push('Send to any of these with send(to="<instance_id>")');
       return textResult(lines.join("\n"));
     } catch (e) {

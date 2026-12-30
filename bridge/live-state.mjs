@@ -6,7 +6,7 @@
 //   wakes-<pid>     messages in a row, nobody typing      hold-<pid>    why messages are held, if they are
 //   owner-<channel> the session that last posted there    cursor-<channel>  last message id this computer saw
 //   mailbox/<nonce> signed envelopes not yet shown        claimed/<nonce>  taken by exactly one session
-//   shown-<pid>-<channel>  last message id shown in that session; the bridge reports it to the server
+//   shown-<pid>-<channel>  message ids shown in that session; the bridge reports it to the server
 //   rooms-<hash>    the team rooms of one project folder: here, never in the project, so a cloned repo can't join any
 //   news            lines to show once, in the next session that starts or gets a prompt
 //   seen/<nonce>    every nonce accepted, kept longer than a message can be late, so a replay is refused
@@ -129,10 +129,11 @@ export function takeNews(env) {
 
 export function markShown(pid, channel, id, env) {
   const name = `shown-${pid}-${safe(channel)}.json`;
-  if (id > (Number(readLive(name, env)?.id) || 0)) write(name, { channel, id }, env);
+  const ids = readLive(name, env)?.ids ?? [];
+  if (!ids.includes(id)) write(name, { channel, ids: [...ids, id].slice(-200) }, env);
 }
 export const listShown = (pid, env) =>
-  names(liveDir(env)).filter((n) => n.startsWith(`shown-${pid}-`)).map((n) => readLive(n, env)).filter((s) => s && Number.isInteger(s.id));
+  names(liveDir(env)).filter((n) => n.startsWith(`shown-${pid}-`)).map((n) => readLive(n, env)).filter((s) => s && Array.isArray(s.ids));
 
 export function readCursor(channel, env) {
   const id = readLive(`cursor-${safe(channel)}.json`, env)?.id;

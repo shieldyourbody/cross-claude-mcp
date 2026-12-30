@@ -1,6 +1,8 @@
 // Gate 6 scope enforcement shared by server.mjs and rest-api.mjs. Scoped keys are teammate identities only.
 // Refusal logging + the scoped-key alarm, the per-key send rate cap, the content size cap, and name binding.
 
+import { isInstanceName } from "./scope-match.mjs";
+
 export const SCOPE_WINDOW_MS = 10 * 60 * 1000;
 export const SCOPE_SEND_MAX = 30;
 export const SCOPE_CONTENT_MAX = 65536;
@@ -51,5 +53,5 @@ export function scopeSeenAllowed(keyId, now = Date.now()) {
 
 // Name binding: a scoped key may register or send only as "<instance_prefix>-<name>". No prefix means no names.
 export function nameBound(scope, name) {
-  return typeof name === "string" && !!scope.prefix && name.length > scope.prefix.length + 1 && name.startsWith(`${scope.prefix}-`);
+  return isInstanceName(name) && !!scope.prefix && name.length > scope.prefix.length + 1 && name.startsWith(`${scope.prefix}-`);
 }

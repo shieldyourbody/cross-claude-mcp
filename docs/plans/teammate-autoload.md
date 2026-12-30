@@ -60,9 +60,10 @@ node bridge/test-roster.mjs
 node bridge/test-bridge-seen.mjs
 node bridge/test-bridge-rooms.mjs
 node bridge/test-bridge-hook.mjs
+node bridge/test-bridge-room-guard.mjs
 python3 -m pytest -q tests/test_teammate_turn_guard.py
 ```
-On R's machines `test-bridge-hook.mjs` has to be run by R: the enforcement-layer guard refuses it from a Claude session.
+On R's machines `test-bridge-hook.mjs` and `test-bridge-room-guard.mjs` have to be run by R: the enforcement-layer guard refuses them from a Claude session.
 
 ## Premise Check
 - VERIFIED: `asyncRewake` exit 2 wakes an idle session under a plain `claude` start in auto mode, twice in a row (studio, CC 2.1.358, 2026-12-29).

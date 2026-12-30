@@ -109,6 +109,8 @@ try {
   ok(await until(() => t.loadTrusted(cfg("ann-pc"))["ben-mac"] && live.readStatus(process.pid, cfg("ann-pc"))?.channels.length === 0), "leaves the shared room once the list makes it a team room", JSON.stringify(live.readStatus(process.pid, cfg("ann-pc"))));
   const refusedRoom = await lone.call("join_room", { name: "nowhere" });
   ok(/session id is unknown/.test(refusedRoom) && !/nowhere/.test(await lone.call("list_rooms")), "can't make or join a room", refusedRoom);
+  const loneLine = await line("ann-pc");
+  ok(/NOT CONNECTED\. It can't tell which Claude session this is/.test(loneLine), "and the status line says why", loneLine);
   await lone.close();
   for (const n of TEAM) {
     fs.mkdirSync(path.join(home[n], ".claude", "sessions"), { recursive: true });
@@ -167,9 +169,10 @@ try {
   await ann.close();
   const cfo = path.join(home["ann-pc"], "cfo");
   live.saveRoom(cfo, live.savedRooms(path.join(home["ann-pc"], "launch"), annEnv)[0], annEnv);
-  ann = await open("ann-pc", "cfo");
+  ann = await open("ann-pc", "cfo", false);
+  await until(() => live.readStatus(process.pid, annEnv)?.notes?.length);
   const denied = await line("ann-pc");
-  ok(!/listening on[^.]*bagby/.test(denied) && /Not in #team-bagby-launch: this project may not use team rooms/.test(denied), "a saved room in a project that may not use rooms", denied);
+  ok(live.readStatus(process.pid, annEnv).channels.length === 0 && /NOT CONNECTED\. Team rooms are switched off in this project folder, on purpose/.test(denied) && /Not in #team-bagby-launch: this project may not use team rooms/.test(denied), "a saved room in a project that may not use rooms", denied);
   await ann.close();
   const D = (await import("better-sqlite3")).default;
   const db = new D(path.join(ROOT, ".cross-claude-mcp", "messages.db"));
@@ -232,4 +235,4 @@ try {
   fs.rmSync(ROOT, { recursive: true, force: true });
 }
 console.log(`\n${passed} passed, ${failed} failed`);
-process.exit(failed || passed < 36 ? 1 : 0);
+process.exit(failed || passed < 37 ? 1 : 0);

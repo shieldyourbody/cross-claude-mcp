@@ -711,6 +711,7 @@ async function main() {
       await refreshRoster();
       await syncRooms();
       if (myGen !== gen) return;
+      if (!channels.size) throw new Error("no channel to listen to");
       if (!cursorReady) {
         await initCursor();
         if (myGen !== gen) return;
@@ -1228,6 +1229,8 @@ async function main() {
     try {
       live.writeStatus(sessionPid, {
         version: VERSION, identity: identityName, instanceId, canSend: !!ident, connected, mode, lastError,
+        // Why this session may use no team channel at all, if so.
+        off: channels.size ? null : teamDenyReason() ? "project" : !sessionId ? "session" : null,
         killed: isKilled() ? "host" : serverKilled ? "server" : null,
         channels: [...channels], refused: [...refused.keys()], wanted: BRIDGE_CHANNEL,
         notes: [...roomNotes, ...(rosterWhy && rosterWhy !== "expired" ? [`A new team list was refused (${rosterWhy}). Tell R.`] : [])],

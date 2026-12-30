@@ -3,6 +3,7 @@
  * Uses SQLite locally, PostgreSQL on Railway (when DATABASE_URL is set).
  */
 
+import { randomUUID } from "crypto";
 import { messageEvents } from "./message-events.mjs";
 import { requestContext } from "./request-context.mjs";
 
@@ -64,6 +65,18 @@ const SCHEMA_SQL = `
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (channel, instance_id)
   );
+
+  CREATE TABLE IF NOT EXISTS room_audit (
+    room_id TEXT PRIMARY KEY,
+    room TEXT NOT NULL,
+    created_by TEXT,
+    created_at TIMESTAMP,
+    last_message_at TIMESTAMP,
+    message_count INTEGER NOT NULL,
+    first_message_id INTEGER,
+    last_message_id INTEGER,
+    deleted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  );
 `;
 
 const INDEX_SQL = `
@@ -79,10 +92,18 @@ const MIGRATION_SESSION_TOKEN_SQLITE = `ALTER TABLE instances ADD COLUMN session
 // Migration: per-identity sender stamp (nullable; NULL for legacy and unauthenticated writes)
 const MIGRATION_SENDER_KEY_PG = `ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender_key_id TEXT`;
 
-// Migration: when a channel last got a message. Messages are purged after a week, so it can't be derived from them.
+// Migration: what cleanup and its audit row need to know about a channel. Messages are purged after a week, so none of
+// it can be derived from them later. last_active_at is the last message's time, or the creation time of an empty room.
 // Existing channels start counting from the day of the migration.
-const MIGRATION_LAST_ACTIVE_PG = `ALTER TABLE channels ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMP`;
-const BACKFILL_LAST_ACTIVE = `UPDATE channels SET last_active_at = CURRENT_TIMESTAMP WHERE last_active_at IS NULL`;
+const CHANNEL_COLUMNS = {
+  last_active_at: "TIMESTAMP", room_id: "TEXT", created_by: "TEXT",
+  message_count: "INTEGER NOT NULL DEFAULT 0", first_message_id: "INTEGER", last_message_id: "INTEGER",
+};
+const BACKFILL_CHANNELS = `UPDATE channels SET last_active_at = CURRENT_TIMESTAMP,
+  message_count = (SELECT COUNT(*) FROM messages m WHERE m.channel = channels.name),
+  first_message_id = (SELECT MIN(id) FROM messages m WHERE m.channel = channels.name),
+  last_message_id = (SELECT MAX(id) FROM messages m WHERE m.channel = channels.name)
+  WHERE last_active_at IS NULL`;
 
 /**
  * Normalize channel names: lowercase, replace spaces/underscores with hyphens,
@@ -123,8 +144,13 @@ class SqliteDB {
       this.db.exec(`ALTER TABLE messages ADD COLUMN sender_key_id TEXT`);
     }
     const channelCols = this.db.prepare(`PRAGMA table_info(channels)`).all().map((c) => c.name);
-    if (!channelCols.includes("last_active_at")) this.db.exec(`ALTER TABLE channels ADD COLUMN last_active_at TEXT`);
-    this.db.exec(BACKFILL_LAST_ACTIVE);
+    for (const [col, type] of Object.entries(CHANNEL_COLUMNS)) {
+      if (!channelCols.includes(col)) this.db.exec(`ALTER TABLE channels ADD COLUMN ${col} ${type.replace("TIMESTAMP", "TEXT")}`);
+    }
+    this.db.exec(BACKFILL_CHANNELS);
+    for (const { name } of this.db.prepare(`SELECT name FROM channels WHERE room_id IS NULL`).all()) {
+      this.db.prepare(`UPDATE channels SET room_id = ? WHERE name = ?`).run(randomUUID(), name);
+    }
     this.db.prepare(`INSERT OR IGNORE INTO channels (name, description) VALUES ('general', 'Default channel for cross-instance communication')`).run();
   }
 
@@ -164,8 +190,21 @@ class SqliteDB {
     ).run(thresholdSeconds);
   }
 
-  createChannel(name, description) {
-    this.db.prepare(`INSERT OR IGNORE INTO channels (name, description, last_active_at) VALUES (?, ?, datetime('now'))`).run(name, description);
+  createChannel(name, description, createdBy = null) {
+    this.db.prepare(`INSERT OR IGNORE INTO channels (name, description, last_active_at, room_id, created_by) VALUES (?, ?, datetime('now'), ?, ?)`)
+      .run(name, description, randomUUID(), createdBy);
+  }
+
+  getChannel(name) {
+    return this.db.prepare(`SELECT * FROM channels WHERE name = ?`).get(name) ?? null;
+  }
+
+  roomsCreatedToday(keyId) {
+    return this.db.prepare(`SELECT COUNT(*) AS n FROM channels WHERE created_by = ? AND created_at > datetime('now', '-1 day')`).get(keyId).n;
+  }
+
+  idleChannels(maxIdleDays) {
+    return this.db.prepare(`SELECT name FROM channels WHERE last_active_at < datetime('now', ?) ORDER BY name`).all(`-${maxIdleDays} days`).map((r) => r.name);
   }
 
   listChannels() {
@@ -209,11 +248,14 @@ class SqliteDB {
 
   sendMessage(channel, sender, content, messageType, inReplyTo) {
     const senderKeyId = requestContext.getStore()?.keyId ?? null;
-    this.db.prepare(`UPDATE channels SET last_active_at = datetime('now') WHERE name = ?`).run(channel);
     const result = this.db.prepare(
       `INSERT INTO messages (channel, sender, content, message_type, in_reply_to, sender_key_id) VALUES (?, ?, ?, ?, ?, ?)`
     ).run(channel, sender, content, messageType, inReplyTo, senderKeyId);
     const id = result.lastInsertRowid;
+    this.db.prepare(`
+      UPDATE channels SET last_active_at = datetime('now'), message_count = message_count + 1,
+        first_message_id = COALESCE(first_message_id, ?), last_message_id = ? WHERE name = ?
+    `).run(id, id, channel);
     try {
       messageEvents.emit("message", { id: Number(id), channel, sender, content, message_type: messageType, in_reply_to: inReplyTo ?? null, sender_key_id: senderKeyId, created_at: new Date().toISOString() });
     } catch (e) {
@@ -336,11 +378,14 @@ class SqliteDB {
     this.db.prepare(`DELETE FROM seen_marks WHERE channel = ? AND instance_id = ?`).run(channel, instanceId);
   }
 
-  // Deletes one room with everything in it, only if it is still unused for maxIdleDays at that moment.
+  // Audits and deletes one room with everything in it, only if it is still unused for maxIdleDays at that moment.
   deleteIdleChannel(name, maxIdleDays) {
     return this.db.transaction(() => {
       const idle = this.db.prepare(`SELECT 1 FROM channels WHERE name = ? AND last_active_at < datetime('now', ?)`).get(name, `-${maxIdleDays} days`);
       if (!idle) return false;
+      this.db.prepare(`INSERT INTO room_audit (room_id, room, created_by, created_at, last_message_at, message_count, first_message_id, last_message_id)
+        SELECT room_id, name, created_by, created_at, CASE WHEN message_count > 0 THEN last_active_at END, message_count, first_message_id, last_message_id
+        FROM channels WHERE name = ?`).run(name);
       this.db.prepare(`UPDATE messages SET in_reply_to = NULL WHERE in_reply_to IN (SELECT id FROM messages WHERE channel = ?)`).run(name);
       for (const t of ["messages", "seen_marks", "read_cursors"]) this.db.prepare(`DELETE FROM ${t} WHERE channel = ?`).run(name);
       this.db.prepare(`DELETE FROM channels WHERE name = ?`).run(name);
@@ -355,6 +400,7 @@ class SqliteDB {
     const data = this.db.prepare(`DELETE FROM shared_data WHERE created_at < datetime('now', ?)`).run(interval);
     // Opportunistic cleanup: purge read_cursors older than 30 days (independent of maxAgeDays)
     const cursors = this.db.prepare(`DELETE FROM read_cursors WHERE updated_at < datetime('now', '-30 days')`).run();
+    this.db.prepare(`DELETE FROM room_audit WHERE deleted_at < datetime('now', '-365 days')`).run();
     return { messages: msgs.changes, instances: inst.changes, shared_data: data.changes, read_cursors: cursors.changes };
   }
 
@@ -402,8 +448,11 @@ class PostgresDB {
     await this.pool.query(MIGRATION_SESSION_TOKEN_PG).catch(() => {});
     // Migration: per-identity sender stamp; errors propagate (no silent swallow)
     await this.pool.query(MIGRATION_SENDER_KEY_PG);
-    await this.pool.query(MIGRATION_LAST_ACTIVE_PG);
-    await this.pool.query(BACKFILL_LAST_ACTIVE);
+    for (const [col, type] of Object.entries(CHANNEL_COLUMNS)) {
+      await this.pool.query(`ALTER TABLE channels ADD COLUMN IF NOT EXISTS ${col} ${type}`);
+    }
+    await this.pool.query(BACKFILL_CHANNELS);
+    await this.pool.query(`UPDATE channels SET room_id = gen_random_uuid()::text WHERE room_id IS NULL`);
   }
 
   async getInstance(instanceId) {
@@ -446,11 +495,24 @@ class PostgresDB {
     );
   }
 
-  async createChannel(name, description) {
+  async createChannel(name, description, createdBy = null) {
     await this.pool.query(
-      `INSERT INTO channels (name, description, last_active_at) VALUES ($1, $2, NOW()) ON CONFLICT (name) DO NOTHING`,
-      [name, description]
+      `INSERT INTO channels (name, description, last_active_at, room_id, created_by) VALUES ($1, $2, NOW(), $3, $4) ON CONFLICT (name) DO NOTHING`,
+      [name, description, randomUUID(), createdBy]
     );
+  }
+
+  async getChannel(name) {
+    return (await this.pool.query(`SELECT * FROM channels WHERE name = $1`, [name])).rows[0] ?? null;
+  }
+
+  async roomsCreatedToday(keyId) {
+    const r = await this.pool.query(`SELECT COUNT(*)::int AS n FROM channels WHERE created_by = $1 AND created_at > NOW() - INTERVAL '1 day'`, [keyId]);
+    return r.rows[0].n;
+  }
+
+  async idleChannels(maxIdleDays) {
+    return (await this.pool.query(`SELECT name FROM channels WHERE last_active_at < NOW() - INTERVAL '1 day' * $1 ORDER BY name`, [maxIdleDays])).rows.map((r) => r.name);
   }
 
   async listChannels() {
@@ -497,9 +559,12 @@ class PostgresDB {
 
   async sendMessage(channel, sender, content, messageType, inReplyTo) {
     const senderKeyId = requestContext.getStore()?.keyId ?? null;
-    await this.pool.query(`UPDATE channels SET last_active_at = NOW() WHERE name = $1`, [channel]);
+    // One statement, so the message and the channel's record of it are saved together or not at all.
     const result = await this.pool.query(
-      `INSERT INTO messages (channel, sender, content, message_type, in_reply_to, sender_key_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+      `WITH m AS (INSERT INTO messages (channel, sender, content, message_type, in_reply_to, sender_key_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id),
+        c AS (UPDATE channels SET last_active_at = NOW(), message_count = message_count + 1,
+          first_message_id = COALESCE(first_message_id, (SELECT id FROM m)), last_message_id = GREATEST(last_message_id, (SELECT id FROM m)) WHERE name = $1)
+       SELECT id FROM m`,
       [channel, sender, content, messageType, inReplyTo, senderKeyId]
     );
     const id = result.rows[0].id;
@@ -644,7 +709,7 @@ class PostgresDB {
     await this.pool.query(`DELETE FROM seen_marks WHERE channel = $1 AND instance_id = $2`, [channel, instanceId]);
   }
 
-  // Deletes one room with everything in it, only if it is still unused for maxIdleDays at that moment.
+  // Audits and deletes one room with everything in it, only if it is still unused for maxIdleDays at that moment.
   async deleteIdleChannel(name, maxIdleDays) {
     const c = await this.pool.connect();
     try {
@@ -652,6 +717,9 @@ class PostgresDB {
       // The row lock makes a message posted at this moment wait, then fail or land in a new room; never half-deleted.
       const idle = await c.query(`SELECT 1 FROM channels WHERE name = $1 AND last_active_at < NOW() - INTERVAL '1 day' * $2 FOR UPDATE`, [name, maxIdleDays]);
       if (idle.rowCount) {
+        await c.query(`INSERT INTO room_audit (room_id, room, created_by, created_at, last_message_at, message_count, first_message_id, last_message_id)
+        SELECT room_id, name, created_by, created_at, CASE WHEN message_count > 0 THEN last_active_at END, message_count, first_message_id, last_message_id
+        FROM channels WHERE name = $1`, [name]);
         await c.query(`UPDATE messages SET in_reply_to = NULL WHERE in_reply_to IN (SELECT id FROM messages WHERE channel = $1)`, [name]);
         for (const t of ["messages", "seen_marks", "read_cursors"]) await c.query(`DELETE FROM ${t} WHERE channel = $1`, [name]);
         await c.query(`DELETE FROM channels WHERE name = $1`, [name]);
@@ -673,6 +741,7 @@ class PostgresDB {
     const data = await this.pool.query(`DELETE FROM shared_data WHERE created_at < NOW() - INTERVAL '1 day' * $1`, [maxAgeDays]);
     // Opportunistic cleanup: purge read_cursors older than 30 days (independent of maxAgeDays)
     const cursors = await this.pool.query(`DELETE FROM read_cursors WHERE updated_at < NOW() - INTERVAL '30 days'`);
+    await this.pool.query(`DELETE FROM room_audit WHERE deleted_at < NOW() - INTERVAL '365 days'`);
     return { messages: msgs.rowCount, instances: inst.rowCount, shared_data: data.rowCount, read_cursors: cursors.rowCount };
   }
 

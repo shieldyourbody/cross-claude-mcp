@@ -12,7 +12,7 @@ import { Router } from "express";
 import { STALE_THRESHOLD_SECONDS } from "./tools.mjs";
 import { normalizeChannelName } from "./db.mjs";
 import { messageEvents } from "./message-events.mjs";
-import { scopeRefuse, scopeSendAllowed, nameBound, SCOPE_CONTENT_MAX } from "./scope-guard.mjs";
+import { scopeRefuse, scopeSeenAllowed, scopeSendAllowed, nameBound, SCOPE_CONTENT_MAX } from "./scope-guard.mjs";
 import { channelAllowed, isTeamRoom, TEAM_PATTERN, TEAM_ROOM_CAP } from "./scope-match.mjs";
 
 // Gate 6: scoped (teammate) keys. server.mjs sets req.scope to {channels: Set, prefix} or null when unscoped.
@@ -22,6 +22,9 @@ const SCOPED_ROUTES = [
   ["POST", /^\/messages$/],
   ["GET", /^\/messages\/[^/]+$/],
   ["GET", /^\/messages\/[^/]+\/[^/]+\/replies$/],
+  ["GET", /^\/roster$/],
+  ["GET", /^\/rooms\/[^/]+$/],
+  ["POST", /^\/rooms\/[^/]+$/],
   ["GET", /^\/seen\/[^/]+$/],
   ["POST", /^\/seen\/[^/]+$/],
   ["GET", /^\/stream$/],
@@ -30,6 +33,7 @@ const SCOPED_ROUTES = [
   ["GET", /^\/search$/],
   ["GET", /^\/instances$/],
 ];
+const NEW_ROOMS_PER_DAY = 5;
 const inScope = (req, channel) => !req.scope || channelAllowed(req.scope.channels, channel);
 const filterScope = (req, rows, field) => (req.scope ? rows.filter((row) => channelAllowed(req.scope.channels, row[field])) : rows);
 const denyScope = (req, res) => scopeRefuse(req, res, "out_of_scope", 403);
@@ -46,6 +50,17 @@ export function createRestRouter(db) {
     if (!req.scope.channels.has(TEAM_PATTERN)) return exact;
     const rooms = (await db.listChannels()).map((c) => c.name).filter(isTeamRoom);
     return [...new Set([...exact, ...rooms])];
+  };
+  // Makes sure a channel exists. Returns null, or why a new team room was refused.
+  const openRoom = async (req, name) => {
+    if (isTeamRoom(name) && !(await db.getChannel(name))) {
+      const rooms = (await db.listChannels()).filter((c) => isTeamRoom(c.name));
+      if (rooms.length >= TEAM_ROOM_CAP) return { reason: "room_cap", status: 409 };
+      if (req.keyId && (await db.roomsCreatedToday(req.keyId)) >= NEW_ROOMS_PER_DAY) return { reason: "room_limit", status: 429 };
+      console.error(`[SCOPE] new_room key=${req.keyId} room=${name}`);
+    }
+    await db.createChannel(name, null, req.keyId ?? null);
+    return null;
   };
   router.use((req, res, next) => {
     if (!req.scope) return next();
@@ -132,15 +147,8 @@ export function createRestRouter(db) {
       // Accepted caveats (SG): (1) the MCP create_channel tool (tools.mjs) is not capped; scoped teammate keys can
       // never reach /mcp, so only R's unscoped keys can create rooms there. (2) Two concurrent first-posts to
       // different new rooms can both pass the count check, so the cap can overshoot by one.
-      if (isTeamRoom(normalized)) {
-        const names = (await db.listChannels()).map((c) => c.name);
-        if (!names.includes(normalized)) {
-          if (names.filter(isTeamRoom).length >= TEAM_ROOM_CAP) return scopeRefuse(req, res, "room_cap", 409);
-          console.error(`[SCOPE] new_room key=${req.keyId} room=${normalized}`);
-        }
-      }
-      // Auto-create channel if it doesn't exist
-      await db.createChannel(normalized, null);
+      const no = await openRoom(req, normalized);
+      if (no) return scopeRefuse(req, res, no.reason, no.status);
       const id = await db.sendMessage(normalized, sender, content, message_type, in_reply_to || null);
       res.json({ ok: true, id: Number(id), channel: normalized, message_type });
     } catch (e) { next(e); }
@@ -181,6 +189,37 @@ export function createRestRouter(db) {
     } catch (e) { next(e); }
   });
 
+  // --- Team rooms: look one up, or open it. room_id tells a deleted room from a new one with the same name. ---
+
+  router.get("/rooms/:name", async (req, res, next) => {
+    try {
+      const { name } = req.params;
+      if (!inScope(req, name)) return denyScope(req, res);
+      const room = isTeamRoom(name) ? await db.getChannel(name) : null;
+      if (!room) return res.status(404).json({ error: "no_such_room" });
+      res.json({ name, room_id: room.room_id });
+    } catch (e) { next(e); }
+  });
+
+  router.post("/rooms/:name", async (req, res, next) => {
+    try {
+      const { name } = req.params;
+      if (!inScope(req, name)) return denyScope(req, res);
+      if (!isTeamRoom(name)) return res.status(400).json({ error: "not a team room name" });
+      const existed = !!(await db.getChannel(name));
+      const no = await openRoom(req, name);
+      if (no) return scopeRefuse(req, res, no.reason, no.status);
+      res.json({ name, room_id: (await db.getChannel(name)).room_id, created: !existed });
+    } catch (e) { next(e); }
+  });
+
+  // The signed team list (bridge/roster.mjs). Stored as is: only the computers that read it can judge it.
+  router.get("/roster", (req, res) => {
+    const roster = (process.env.CROSS_CLAUDE_ROSTER || "").trim();
+    if (!roster) return res.status(404).json({ error: "no_roster" });
+    res.json({ roster });
+  });
+
   // --- Seen marks: which instances have joined a channel, and the last message each has shown its Claude ---
 
   router.get("/seen/:channel", async (req, res, next) => {
@@ -200,6 +239,7 @@ export function createRestRouter(db) {
       if (!inScope(req, channel)) return denyScope(req, res);
       if (!instance_id || typeof instance_id !== "string") return res.status(400).json({ error: "instance_id is required" });
       if (req.scope && !nameBound(req.scope, instance_id)) return denyScope(req, res);
+      if (req.scope && !scopeSeenAllowed(req.keyId)) return scopeRefuse(req, res, "rate_limited", 429);
       if (left === true) await db.removeSeen(channel, instance_id);
       else {
         if (!Number.isInteger(last_id) || last_id < 0 || last_id > 2147483647) return res.status(400).json({ error: "last_id must be a message id" });

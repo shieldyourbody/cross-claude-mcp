@@ -39,6 +39,16 @@ export function scopeSendAllowed(keyId, now = Date.now()) {
   return true;
 }
 
+// Seen marks: a bridge writes one per room about every 10 seconds at most, so this only stops a runaway client.
+export const SCOPE_SEEN_MAX = 300;
+const seenTimes = new Map();
+export function scopeSeenAllowed(keyId, now = Date.now()) {
+  const times = recent(seenTimes, keyId, now);
+  if (times.length >= SCOPE_SEEN_MAX) return false;
+  times.push(now);
+  return true;
+}
+
 // Name binding: a scoped key may register or send only as "<instance_prefix>-<name>". No prefix means no names.
 export function nameBound(scope, name) {
   return typeof name === "string" && !!scope.prefix && name.length > scope.prefix.length + 1 && name.startsWith(`${scope.prefix}-`);

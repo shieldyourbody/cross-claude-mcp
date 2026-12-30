@@ -55,19 +55,40 @@ function loadKeyEntries(raw) {
   return entries;
 }
 
+// Team rooms with no message for ROOM_IDLE_DAYS are deleted once a day. team-syb never is, nor any room a key is granted
+// by its exact name, nor any in CROSS_CLAUDE_HOLD_ROOMS (comma-separated; security-guard). All other channels are left alone.
+// ROOM_CLEANUP=delete turns it on; anything else only lists what would go. More than ROOM_MAX_DELETE in one run means
+// something is wrong, so then nothing is deleted. ROOM_CLEANUP_PING_URL hears how each run went.
 const ROOM_IDLE_DAYS = 30;
-// Never deleted, plus every room a key is granted by its exact name.
+const ROOM_MAX_DELETE = 5;
 const PERMANENT_ROOMS = ["team-syb"];
 
-// Deletes team rooms with no message for ROOM_IDLE_DAYS. All other channels are left alone. Returns the deleted names.
-async function removeIdleRooms(db, keyScopes) {
-  const keep = new Set(PERMANENT_ROOMS);
-  for (const s of keyScopes.values()) for (const c of s.channels) keep.add(c);
-  const removed = [];
-  for (const { name } of await db.listChannels()) {
-    if (isTeamRoom(name) && !keep.has(name) && (await db.deleteIdleChannel(name, ROOM_IDLE_DAYS))) removed.push(name);
+async function cleanRooms(db, keyScopes) {
+  let failed = false;
+  try {
+    const keep = new Set([...PERMANENT_ROOMS, ...(process.env.CROSS_CLAUDE_HOLD_ROOMS || "").split(",").map((r) => r.trim())]);
+    for (const s of keyScopes.values()) for (const c of s.channels) keep.add(c);
+    const idle = (await db.idleChannels(ROOM_IDLE_DAYS)).filter((n) => isTeamRoom(n) && !keep.has(n));
+    if (idle.length > ROOM_MAX_DELETE) {
+      failed = true;
+      console.error(`[ROOMS] ALARM ${idle.length} idle rooms in one run (limit ${ROOM_MAX_DELETE}); nothing deleted: ${idle.join(", ")}`);
+    } else if (process.env.ROOM_CLEANUP !== "delete") {
+      console.log(`[ROOMS] list only: ${idle.length} idle room(s)${idle.length ? `: ${idle.join(", ")}` : ""}`);
+    } else {
+      let n = 0;
+      for (const name of idle) {
+        if (!(await db.deleteIdleChannel(name, ROOM_IDLE_DAYS))) continue;
+        n++;
+        console.log(`[ROOMS] deleted ${name}: no message for ${ROOM_IDLE_DAYS} days`);
+      }
+      console.log(`[ROOMS] run finished: ${n} deleted`);
+    }
+  } catch (e) {
+    failed = true;
+    console.error(`[ROOMS] ALARM cleanup failed: ${e.message}`);
   }
-  return removed;
+  const url = process.env.ROOM_CLEANUP_PING_URL;
+  if (url) await fetch(failed ? `${url}/fail` : url, { signal: AbortSignal.timeout(10000) }).catch((e) => console.error(`[ROOMS] ping failed: ${e.message}`));
 }
 
 // Parses CROSS_CLAUDE_SCOPES (raw JSON object, or base64 of one) into Map<keyId, {channels: Set, prefix}> (Gate 6).
@@ -494,7 +515,6 @@ li{margin:4px 0}</style></head>
       if (total > 0) {
         console.log(`[CLEANUP] Removed ${result.messages} messages, ${result.instances} instances, ${result.shared_data} shared data (older than ${CLEANUP_DAYS} days)`);
       }
-      for (const name of await removeIdleRooms(db, keyScopes)) console.log(`[CLEANUP] Removed room ${name}: no message for ${ROOM_IDLE_DAYS} days`);
     } catch (err) {
       console.error(`[CLEANUP] Error: ${err.message}`);
     }
@@ -502,12 +522,15 @@ li{margin:4px 0}</style></head>
 
   await runCleanup();
   const cleanupInterval = setInterval(runCleanup, CLEANUP_INTERVAL_MS);
+  await cleanRooms(db, keyScopes);
+  const roomInterval = setInterval(() => void cleanRooms(db, keyScopes), 24 * CLEANUP_INTERVAL_MS);
 
   // Graceful shutdown: clean up intervals
   const shutdown = () => {
     clearInterval(sessionSweepInterval);
     clearInterval(sseSweepInterval);
     clearInterval(cleanupInterval);
+    clearInterval(roomInterval);
     process.exit(0);
   };
 

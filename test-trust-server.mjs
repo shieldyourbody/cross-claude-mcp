@@ -16,7 +16,8 @@ const TOK_BAD = "tok-" + "x";
 
 const sha256hex = (s) => createHash('sha256').update(s).digest('hex');
 const TOK_C = "tok-" + "c";
-const KEYS_JSON = JSON.stringify({ "host-a": sha256hex(TOK_A), "host-b": sha256hex(TOK_B), "host-c": sha256hex(TOK_C) });
+const KEYS_JSON = JSON.stringify({ "host-a": sha256hex(TOK_A), "host-b": sha256hex(TOK_B), "host-c": sha256hex(TOK_C),
+  ...Object.fromEntries([0, 1, 2, 3].map((i) => [`host-r${i}`, sha256hex(`tok-r${i}`)])) });
 const CROSS_CLAUDE_KEYS = Buffer.from(KEYS_JSON).toString('base64');
 
 const assert = (cond, label) => {
@@ -469,9 +470,10 @@ const main = async () => {
       failed += t.passed ? 0 : 1;
     }
     // Cap: team-syb already exists, so 19 more rooms reach 20; the 21st new room is refused. Existing rooms still post.
+    // Four keys share the work, because one key may make only 5 new rooms a day (test-rooms.mjs).
     const capStatuses = [];
     for (let i = 1; i <= 19; i += 1) {
-      capStatuses.push((await req('POST', '/api/messages', { token: TOK_A, body: { channel: `team-r${i}`, sender: "r-room", content: "x" } })).status);
+      capStatuses.push((await req('POST', '/api/messages', { token: `tok-r${Math.floor((i - 1) / 5)}`, body: { channel: `team-r${i}`, sender: "r-room", content: "x" } })).status);
     }
     const over = await req('POST', '/api/messages', { token: TOK_A, body: { channel: "team-r20", sender: "r-room", content: "x" } });
     const again = await req('POST', '/api/messages', { token: TOK_A, body: { channel: "team-r1", sender: "r-room", content: "y" } });
@@ -487,7 +489,7 @@ const main = async () => {
     failed += lst.passed ? 0 : 1;
     await new Promise((r) => setTimeout(r, 300));
     const roomLogs = scopeStderr();
-    const nl = assert(roomLogs.includes('[SCOPE] new_room key=host-a room=team-r1') && roomLogs.includes('[SCOPE] room_cap key=host-a') && !roomLogs.includes('new_room key=host-a room=team-r20'),
+    const nl = assert(roomLogs.includes('[SCOPE] new_room key=host-r0 room=team-r1') && roomLogs.includes('[SCOPE] room_cap key=host-a') && !roomLogs.includes('new_room key=host-a room=team-r20'),
       'R15. first post to a new room logs [SCOPE] new_room; the cap refusal logs [SCOPE] room_cap');
     passed += nl.passed ? 1 : 0;
     failed += nl.passed ? 0 : 1;

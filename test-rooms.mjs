@@ -31,9 +31,9 @@ const call = async (who, method, path, body) => {
 const post = (who, sender, channel) => call(who, "POST", "/messages", { channel, sender, content: "x" });
 
 let proc, log;
-const start = async () => {
+const start = async (extra = {}) => {
   log = "";
-  proc = spawn("node", ["server.mjs"], { cwd: HERE, env: { PATH: process.env.PATH, HOME, PORT: String(port), CROSS_CLAUDE_KEYS: KEYS, CROSS_CLAUDE_SCOPES: SCOPES, ...(PG ? { DATABASE_URL: PG } : {}) } });
+  proc = spawn("node", ["server.mjs"], { cwd: HERE, env: { PATH: process.env.PATH, HOME, PORT: String(port), CROSS_CLAUDE_KEYS: KEYS, CROSS_CLAUDE_SCOPES: SCOPES, ...(PG ? { DATABASE_URL: PG } : {}), ...extra } });
   for (const s of [proc.stdout, proc.stderr]) s.on("data", (d) => { log += d; });
   for (let i = 0; i < 100; i++) {
     if (/listening on port/.test(log)) return;
@@ -57,7 +57,7 @@ const sql = async (text) => {
 const daysAgo = (n) => (PG ? `NOW() - INTERVAL '${n} days'` : `datetime('now', '-${n} days')`);
 
 try {
-  if (PG) await sql("DROP TABLE IF EXISTS messages, seen_marks, read_cursors, channels, instances, shared_data, invite_codes CASCADE");
+  if (PG) await sql("DROP TABLE IF EXISTS messages, seen_marks, read_cursors, channels, instances, shared_data, invite_codes, room_audit CASCADE");
   await start();
 
   console.log("Rooms on demand");
@@ -66,6 +66,22 @@ try {
   ok((await call("ben", "GET", "/messages/team-bagby-launch")).body.messages?.length === 1, "a colleague reads it");
   ok((await call("old", "GET", "/messages/team-bagby-launch")).status === 403, "a key without team-* is refused");
   ok((await post("ann", "ann-pc", "general")).status === 403, "a teammate still can't post outside team rooms");
+
+  const room = (who, method, name) => call(who, method, `/rooms/${name}`);
+  ok((await room("ann", "GET", "team-new")).status === 404, "a room that doesn't exist is not invented by looking");
+  const opened = await room("ann", "POST", "team-new");
+  ok(opened.body.created === true && !!opened.body.room_id, "opening makes it", JSON.stringify(opened));
+  const again1 = await room("ben", "POST", "team-new");
+  ok(again1.body.created === false && again1.body.room_id === opened.body.room_id, "a colleague opening the same name gets the same room");
+  for (const n of ["general", "dm-ann-pc", "team-"]) ok([400, 403].includes((await room("ann", "POST", n)).status), `"${n}" can't be opened as a room`);
+  ok((await room("old", "POST", "team-new")).status === 403 && (await room("old", "GET", "team-new")).status === 403, "no rooms for a key without team-*");
+  for (const n of ["team-n3", "team-n4"]) await room("ann", "POST", n);
+  ok((await post("ann", "ann-pc", "team-n5")).status === 200, "the fifth new room of the day still works");
+  const sixth = await room("ann", "POST", "team-n6");
+  ok(sixth.status === 429 && sixth.body.error === "room_limit" && (await post("ann", "ann-pc", "team-n6")).status === 429, "the sixth is refused, by opening or by posting", JSON.stringify(sixth));
+  ok((await post("ann", "ann-pc", "team-n5")).status === 200 && (await room("ann", "POST", "team-new")).status === 200, "existing rooms still work after that");
+  ok((await call("ann", "GET", "/roster")).status === 404, "no team list set: says so");
+  ok((await fetch(`${BASE}/api/roster`)).status === 401, "the team list needs a key");
 
   console.log("Seen marks");
   const id = m1.body.id;
@@ -89,33 +105,66 @@ try {
   ok((await row()) === undefined, "leaving a room removes the mark");
 
   console.log("Cleanup after 30 days without a message");
+  await sql(`UPDATE channels SET created_by = 'someone', created_at = ${daysAgo(60)}`); // yesterday's rooms, for the daily limit
   for (const c of ["team-idle", "team-almost", "team-used", "team-named", "team-syb"]) await post("ben", "ben-mac", c);
+  await room("r", "POST", "team-held");
   for (const c of ["dm-old", "general"]) await post("r", "r-mac", c);
   await call("ben", "POST", "/seen/team-idle", { instance_id: "ben-mac", last_id: 9999 });
-  const reply = await call("r", "POST", "/messages", { channel: "general", sender: "r-mac", content: "x", in_reply_to: (await call("r", "GET", "/messages/team-idle")).body.messages[0].id });
+  const idle = (await call("r", "GET", "/messages/team-idle")).body.messages[0].id;
+  const oldId = (await room("ben", "GET", "team-idle")).body.room_id;
+  const reply = await call("r", "POST", "/messages", { channel: "general", sender: "r-mac", content: "x", in_reply_to: idle });
   ok(reply.status === 200, "a reply from another channel points into the idle room");
-  const top = reply.body.id;
+  await sql("DELETE FROM channels WHERE name IN ('team-new', 'team-n3', 'team-n4')");
   await sql(`UPDATE channels SET last_active_at = ${daysAgo(31)} WHERE name <> 'team-almost'`);
   await sql(`UPDATE channels SET last_active_at = ${daysAgo(29)} WHERE name = 'team-almost'`);
   await post("ann", "ann-pc", "team-used");
+  // The idle room holds the newest message of all, so reusing its number would show.
+  const top = (await post("ben", "ben-mac", "team-idle")).body.id;
+  await sql(`UPDATE channels SET last_active_at = ${daysAgo(31)} WHERE name = 'team-idle'`);
+  const HOLD = { CROSS_CLAUDE_HOLD_ROOMS: "team-other, team-held" };
+  const roomNames = async () => (await sql("SELECT name FROM channels")).map((x) => x.name);
+  const before = (await roomNames()).sort().join();
   await stop();
-  await start(); // cleanup runs at start, then hourly
-  const left = (await sql("SELECT name FROM channels")).map((r) => r.name);
-  ok(!left.includes("team-idle"), "the idle room is gone", left.join());
-  ok(!left.includes("team-bagby-launch"), "so is the other idle one");
-  for (const c of ["team-almost", "team-used", "team-named", "team-syb", "dm-old", "general"]) ok(left.includes(c), `#${c} stays`);
+  await start(HOLD);
+  ok((await roomNames()).sort().join() === before && /\[ROOMS\] list only: 3 idle room\(s\): team-bagby-launch, team-idle, team-n5/.test(log), "unless it is switched on, it only lists", log.slice(-400));
+
+  const { createServer: http } = await import("http");
+  const pings = [];
+  const pinger = http((q, a) => { pings.push(q.url); a.end(); });
+  await new Promise((r) => pinger.listen(0, "127.0.0.1", r));
+  const ON = { ...HOLD, ROOM_CLEANUP: "delete", ROOM_CLEANUP_PING_URL: `http://127.0.0.1:${pinger.address().port}/p` };
+  await stop();
+  await start(ON);
+  const left = await roomNames();
+  ok(left.includes("team-syb"), "#team-syb stays, idle or not");
+  ok(!["team-idle", "team-bagby-launch", "team-n5"].some((c) => left.includes(c)), "the idle rooms are gone", left.join());
+  for (const c of ["team-almost", "team-used", "team-named", "team-held", "dm-old", "general"]) ok(left.includes(c), `#${c} stays`);
   const gone = await sql("SELECT channel FROM messages WHERE channel = 'team-idle' UNION ALL SELECT channel FROM seen_marks WHERE channel = 'team-idle'");
   ok(gone.length === 0, "its messages and marks are gone too");
-  ok((await call("r", "GET", "/messages/general")).body.messages.some((m) => m.id === top), "the reply elsewhere is kept");
-  ok(/\[CLEANUP\] Removed room team-idle/.test(log) && !/\[CLEANUP\] Error/.test(log), "the server logs the deletion and no error", log.slice(-300));
-  const again = await post("ann", "ann-pc", "team-idle");
-  ok(again.status === 200 && again.body.id > top, "the name can be used again, and message numbers keep going up", JSON.stringify(again));
+  ok((await call("r", "GET", "/messages/general")).body.messages.some((m) => m.id === reply.body.id), "the reply elsewhere is kept");
+  ok(/\[ROOMS\] deleted team-idle/.test(log) && /run finished: 3 deleted/.test(log) && !/ALARM/.test(log), "the server logs each deletion", log.slice(-300));
+  ok(pings.join() === "/p", "and reports a good run", pings.join());
+  const a = (await sql("SELECT * FROM room_audit WHERE room = 'team-idle'"))[0];
+  ok(a?.room_id === oldId && a.created_by === "ben-mac" && Number(a.message_count) === 2 && Number(a.first_message_id) === idle && Number(a.last_message_id) === top && !!a.last_message_at && !!a.created_at && !!a.deleted_at, "the audit row has everything but the text", JSON.stringify(a));
+  const re = await post("ann", "ann-pc", "team-idle");
+  ok(re.status === 200 && re.body.id > top, "message numbers are never used again, even when the newest message was deleted", `${JSON.stringify(re)} top ${top}`);
+  const newId = (await room("ann", "GET", "team-idle")).body.room_id;
+  ok(!!newId && newId !== oldId, "a new room with the old name has a new id");
+  await sql(`INSERT INTO room_audit (room_id, room, message_count, deleted_at) VALUES ('old1', 'team-x', 0, ${daysAgo(366)}), ('old2', 'team-x', 0, ${daysAgo(364)})`);
+
+  for (let i = 0; i < 6; i++) await sql(`INSERT INTO channels (name, room_id, last_active_at) VALUES ('team-many${i}', 'm${i}', ${daysAgo(40)})`);
+  pings.length = 0;
+  await stop();
+  await start(ON);
+  ok((await roomNames()).filter((n) => n.startsWith("team-many")).length === 6 && /\[ROOMS\] ALARM 6 idle rooms/.test(log) && pings.join() === "/p/fail", "more than five at once: deletes none and raises the alarm", `${pings.join()} ${log.slice(-300)}`);
+  ok((await sql("SELECT room_id FROM room_audit WHERE room = 'team-x'")).map((x) => x.room_id).join() === "old2", "audit rows are kept for a year, then removed");
+  pinger.close();
 
   console.log("Upgrade of an existing database");
   await stop();
-  await sql("UPDATE channels SET last_active_at = NULL");
-  await start();
-  const nulls = await sql("SELECT name FROM channels WHERE last_active_at IS NULL");
+  await sql("UPDATE channels SET last_active_at = NULL, room_id = NULL");
+  await start({ ROOM_CLEANUP: "delete" });
+  const nulls = await sql("SELECT name FROM channels WHERE last_active_at IS NULL OR room_id IS NULL");
   const kept = (await sql("SELECT name FROM channels")).map((r) => r.name);
   ok(nulls.length === 0 && kept.includes("team-idle") && kept.includes("team-used"), "existing rooms start a fresh 30 days instead of being deleted", kept.join());
 } finally {
@@ -123,4 +172,4 @@ try {
   rmSync(HOME, { recursive: true, force: true });
 }
 console.log(`\n${passed} passed, ${failed} failed (${PG ? "Postgres" : "SQLite"})`);
-process.exit(failed || passed < 35 ? 1 : 0);
+process.exit(failed || passed < 53 ? 1 : 0);

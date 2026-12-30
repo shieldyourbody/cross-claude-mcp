@@ -22,6 +22,8 @@ const SCOPED_ROUTES = [
   ["POST", /^\/messages$/],
   ["GET", /^\/messages\/[^/]+$/],
   ["GET", /^\/messages\/[^/]+\/[^/]+\/replies$/],
+  ["GET", /^\/seen\/[^/]+$/],
+  ["POST", /^\/seen\/[^/]+$/],
   ["GET", /^\/stream$/],
   ["GET", /^\/channels$/],
   ["GET", /^\/channels\/search$/],
@@ -176,6 +178,34 @@ export function createRestRouter(db) {
       if (!parent) return res.status(404).json({ error: `Message #${id} not found` });
       const replies = await db.getReplies(id);
       res.json({ parent, replies });
+    } catch (e) { next(e); }
+  });
+
+  // --- Seen marks: which instances have joined a channel, and the last message each has shown its Claude ---
+
+  router.get("/seen/:channel", async (req, res, next) => {
+    try {
+      const { channel } = req.params;
+      if (!inScope(req, channel)) return denyScope(req, res);
+      await db.markStaleOffline(STALE_THRESHOLD_SECONDS);
+      res.json({ seen: await db.listSeen(channel) });
+    } catch (e) { next(e); }
+  });
+
+  // {instance_id, last_id} records it; {instance_id, left: true} removes it.
+  router.post("/seen/:channel", async (req, res, next) => {
+    try {
+      const { channel } = req.params;
+      const { instance_id, last_id, left } = req.body ?? {};
+      if (!inScope(req, channel)) return denyScope(req, res);
+      if (!instance_id || typeof instance_id !== "string") return res.status(400).json({ error: "instance_id is required" });
+      if (req.scope && !nameBound(req.scope, instance_id)) return denyScope(req, res);
+      if (left === true) await db.removeSeen(channel, instance_id);
+      else {
+        if (!Number.isInteger(last_id) || last_id < 0 || last_id > 2147483647) return res.status(400).json({ error: "last_id must be a message id" });
+        await db.setSeen(channel, instance_id, last_id);
+      }
+      res.json({ ok: true });
     } catch (e) { next(e); }
   });
 

@@ -22,7 +22,7 @@ import { createRestRouter } from "./rest-api.mjs";
 import { InviteCodeOAuthProvider, createAuthorizeSubmitHandler } from "./auth.mjs";
 import { requestContext } from "./request-context.mjs";
 import { scopeRefuse } from "./scope-guard.mjs";
-import { TEAM_PATTERN } from "./scope-match.mjs";
+import { isTeamRoom, TEAM_PATTERN } from "./scope-match.mjs";
 import { createHash, timingSafeEqual } from "crypto";
 
 // Parses CROSS_CLAUDE_KEYS (raw JSON object, or base64 of one) into [id, sha256 digest] pairs.
@@ -55,8 +55,23 @@ function loadKeyEntries(raw) {
   return entries;
 }
 
+const ROOM_IDLE_DAYS = 30;
+// Never deleted, plus every room a key is granted by its exact name.
+const PERMANENT_ROOMS = ["team-syb"];
+
+// Deletes team rooms with no message for ROOM_IDLE_DAYS. All other channels are left alone. Returns the deleted names.
+async function removeIdleRooms(db, keyScopes) {
+  const keep = new Set(PERMANENT_ROOMS);
+  for (const s of keyScopes.values()) for (const c of s.channels) keep.add(c);
+  const removed = [];
+  for (const { name } of await db.listChannels()) {
+    if (isTeamRoom(name) && !keep.has(name) && (await db.deleteIdleChannel(name, ROOM_IDLE_DAYS))) removed.push(name);
+  }
+  return removed;
+}
+
 // Parses CROSS_CLAUDE_SCOPES (raw JSON object, or base64 of one) into Map<keyId, {channels: Set, prefix}> (Gate 6).
-// Value: ["team-syb", ...] (no register or send allowed) or {"channels": [...], "instance_prefix": "vicky"}.
+// Value: ["team-syb", ...] (no register or send allowed) or {"channels": [...], "instance_prefix": "ann"}.
 // Channel names are exact, except the ONE pattern form "team-*" (scope-match.mjs; SG 2026-11-17), granted per key.
 // Any other wildcard is rejected. dm-* channels are dropped. Malformed input logs and yields an empty map; never throws.
 function loadKeyScopes(raw) {
@@ -479,6 +494,7 @@ li{margin:4px 0}</style></head>
       if (total > 0) {
         console.log(`[CLEANUP] Removed ${result.messages} messages, ${result.instances} instances, ${result.shared_data} shared data (older than ${CLEANUP_DAYS} days)`);
       }
+      for (const name of await removeIdleRooms(db, keyScopes)) console.log(`[CLEANUP] Removed room ${name}: no message for ${ROOM_IDLE_DAYS} days`);
     } catch (err) {
       console.error(`[CLEANUP] Error: ${err.message}`);
     }

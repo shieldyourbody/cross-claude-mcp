@@ -10,6 +10,7 @@ import path from "path";
 import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import { assertId, configDir, resolveHome } from "./trust.mjs";
+import { rosterSwitch } from "./roster.mjs";
 import { isTeamRoom } from "../scope-match.mjs";
 
 const WIN = process.platform === "win32";
@@ -165,6 +166,7 @@ function main(argv) {
     run("claude", ["mcp", "remove", "--scope", "user", SERVER]);
     if (fs.existsSync(settingsFile)) writeJson(settingsFile, cleaned);
     fs.rmSync(command, { force: true });
+    fs.rmSync(rosterSwitch(), { force: true });
     say("The bridge no longer starts with Claude. Your key and the safety guard were left alone.");
     return;
   }
@@ -179,7 +181,7 @@ function main(argv) {
   if (!isTeamRoom(channel)) throw new Stop(`"${channel}" is not a team channel name.`);
   if (!fs.existsSync(`${REPO}/node_modules/@modelcontextprotocol/sdk`)) {
     say("Installing the bridge's files...");
-    if (run("npm", ["ci", "--no-audit", "--no-fund"], { cwd: REPO, stdio: "inherit" }).status !== 0) throw new Stop("Could not install the bridge's files.");
+    if (run("npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: REPO, stdio: "inherit" }).status !== 0) throw new Stop("Could not install the bridge's files.");
   }
   const py = findPython();
   const test = run(py, [`${REPO}/hooks/teammate-guard-selftest.py`]);
@@ -198,6 +200,7 @@ function main(argv) {
   const backup = `${settingsFile}.before-bridge`;
   if (fs.existsSync(settingsFile) && !fs.existsSync(backup)) fs.copyFileSync(settingsFile, backup);
   writeJson(settingsFile, merged);
+  fs.writeFileSync(rosterSwitch(), "The signed team list is used on this computer. Written by bridge/setup.mjs.\n", { mode: 0o600 });
   // Only seen if the hooks did not load, because session-hook.mjs answers /bridge first.
   fs.writeFileSync(
     command,

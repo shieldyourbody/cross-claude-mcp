@@ -6,6 +6,9 @@
 //   wakes-<pid>     messages in a row, nobody typing      hold-<pid>    why messages are held, if they are
 //   owner-<channel> the session that last posted there    cursor-<channel>  last message id this computer saw
 //   mailbox/<nonce> signed envelopes not yet shown        claimed/<nonce>  taken by exactly one session
+//   shown-<pid>-<channel>  last message id shown in that session; the bridge reports it to the server
+//   rooms-<hash>    the team rooms of one project folder: here, never in the project, so a cloned repo can't join any
+//   news            lines to show once, in the next session that starts or gets a prompt
 //   seen/<nonce>    every nonce accepted, kept longer than a message can be late, so a replay is refused
 import crypto from "crypto";
 import fs from "fs";
@@ -97,6 +100,39 @@ export const setWakes = (pid, n, env) => write(`wakes-${pid}.json`, { n }, env);
 // Why messages are being held in this session (null = they are not). Set when first reported, so it is reported once.
 export const setHold = (pid, why, env) => write(`hold-${pid}.json`, { why }, env);
 export const readHold = (pid, env) => readLive(`hold-${pid}.json`, env)?.why ?? null;
+
+// The full real path, so two folders with the same name are two projects.
+function roomsFile(dir) {
+  let p = path.resolve(dir);
+  try {
+    p = fs.realpathSync(p);
+  } catch {}
+  if (process.platform === "win32") p = p.toLowerCase();
+  return `rooms-${crypto.createHash("sha256").update(p).digest("hex").slice(0, 32)}.json`;
+}
+// [{name, id}]
+export const savedRooms = (dir, env) => {
+  const r = readLive(roomsFile(dir), env)?.rooms;
+  return Array.isArray(r) ? r.filter((x) => x && typeof x.name === "string" && typeof x.id === "string") : [];
+};
+export const saveRoom = (dir, room, env) =>
+  write(roomsFile(dir), { dir: path.resolve(dir), rooms: [...savedRooms(dir, env).filter((r) => r.name !== room.name), room] }, env);
+export const forgetRoom = (dir, name, env) =>
+  write(roomsFile(dir), { dir: path.resolve(dir), rooms: savedRooms(dir, env).filter((r) => r.name !== name) }, env);
+
+export const addNews = (line, env) => write("news.json", { lines: [...(readLive("news.json", env)?.lines ?? []), line].slice(-5) }, env);
+export function takeNews(env) {
+  const lines = readLive("news.json", env)?.lines ?? [];
+  if (lines.length) fs.rmSync(path.join(liveDir(env), "news.json"), { force: true });
+  return lines;
+}
+
+export function markShown(pid, channel, id, env) {
+  const name = `shown-${pid}-${safe(channel)}.json`;
+  if (id > (Number(readLive(name, env)?.id) || 0)) write(name, { channel, id }, env);
+}
+export const listShown = (pid, env) =>
+  names(liveDir(env)).filter((n) => n.startsWith(`shown-${pid}-`)).map((n) => readLive(n, env)).filter((s) => s && Number.isInteger(s.id));
 
 export function readCursor(channel, env) {
   const id = readLive(`cursor-${safe(channel)}.json`, env)?.id;
@@ -209,7 +245,7 @@ export function prune(env, now = Date.now()) {
     }
   }
   for (const n of names(liveDir(env))) {
-    const m = /^(?:status|activity|waiter|notice|wakes|hold)-(\d+)\.json$/.exec(n);
+    const m = /^(?:status|activity|waiter|notice|wakes|hold|shown)-(\d+)(?:-[a-z0-9_-]+)?\.json$/.exec(n);
     const f = path.join(liveDir(env), n);
     if (((m && !pidAlive(Number(m[1]))) || n.startsWith(".tmp-")) && old(f, DEAD_KEEP_MS)) fs.rmSync(f, { force: true });
   }

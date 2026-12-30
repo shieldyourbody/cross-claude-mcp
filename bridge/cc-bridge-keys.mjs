@@ -14,11 +14,15 @@ import {
   defaultIdentity,
   identityHost,
   ensureIdentity,
+  loadBlocks,
   loadIdentity,
   loadTrusted,
   loadTrustedRaw,
+  sameKey,
+  writeBlocks,
   writeTrusted,
 } from "./trust.mjs";
+import { listedKey } from "./roster.mjs";
 
 const USAGE = `usage:
   cc-bridge-keys init [--identity ID] [--force]
@@ -121,21 +125,36 @@ function cmdTrust(args, opts) {
   }
   const trusted = loadTrustedRaw();
   trusted[id] = entry;
+  // Only this explicit command lifts a block.
+  const blocks = readBlocks();
+  const kept = blocks.filter((b) => b.id !== id && !sameKey(b.pub, normalized));
   writeTrusted(trusted);
+  if (kept.length !== blocks.length) writeBlocks(kept);
   process.stdout.write(`trusted: ${id}${opts.teammate ? ` (teammate: ${entry.channels.join(",")})` : ""}\n`);
 }
 
+function readBlocks() {
+  const b = loadBlocks();
+  if (b === null) fail("blocked_keys.json is damaged; nothing changed", 1);
+  return b;
+}
+
+// Removes the local entry and blocks the id and its key, so a team list that still has the person can't bring them back.
 function cmdUntrust(args) {
   const [id] = args;
   if (!id) fail("usage: cc-bridge-keys untrust <id>", 2);
   const trusted = loadTrustedRaw();
-  if (!Object.prototype.hasOwnProperty.call(trusted, id)) {
-    process.stdout.write(`not trusted: ${id}\n`);
-    return;
+  const raw = Object.prototype.hasOwnProperty.call(trusted, id) ? trusted[id] : null;
+  const pubs = new Set([typeof raw === "string" ? raw : raw?.pub, loadTrusted()[id]?.pub, listedKey(id)].filter((p) => typeof p === "string"));
+  const blocks = readBlocks();
+  const known = pubs.size > 0 || blocks.some((b) => b.id === id);
+  for (const pub of pubs.size ? pubs : [null]) if (!blocks.some((b) => b.id === id && (pub === null || sameKey(b.pub, pub)))) blocks.push({ id, pub });
+  writeBlocks(blocks);
+  if (raw !== null) {
+    delete trusted[id];
+    writeTrusted(trusted);
   }
-  delete trusted[id];
-  writeTrusted(trusted);
-  process.stdout.write(`untrusted: ${id}\n`);
+  process.stdout.write(known ? `untrusted: ${id} (blocked)\n` : `not trusted: ${id} (blocked anyway)\n`);
 }
 
 function cmdList() {

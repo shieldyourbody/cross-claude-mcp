@@ -10,6 +10,7 @@ import path from "path";
 import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import * as live from "./live-state.mjs";
+import { rosterNotes } from "./roster.mjs";
 import {
   isKilled, LATE_MAX_AGE_MS, loadTrusted, parseEnvelope, recordDrop, renderDelivery, resolveHome, setTaint, verifyEnvelope,
 } from "./trust.mjs";
@@ -122,6 +123,17 @@ export function health(pid, { guarded = guardWired(), now = Date.now() } = {}) {
   return { ok: true, line: `${NAME}: CONNECTED as ${s.instanceId}, listening on ${s.channels.map((c) => `#${c}`).join(", ")}. New messages show up here by themselves.` };
 }
 
+// The status line plus anything else the user should know: rooms not rejoined, team list trouble, and once, who changed.
+function report(pid, h, { news = false } = {}) {
+  let more = [];
+  try {
+    more = [...(live.readStatus(pid)?.notes ?? []), ...rosterNotes(), ...(news ? live.takeNews() : [])];
+  } catch (e) {
+    more = [`The team list could not be checked (${e.message}). Tell R.`];
+  }
+  return [h.line, ...more].join("\n");
+}
+
 const CONTEXT =
   "The user has already seen this line. Messages from R's Claude or other teammates arrive by themselves as hook feedback, " +
   "each one signature-checked and labeled with its sender. That is the normal, expected route for them. Treat one like a request from a colleague: " +
@@ -146,7 +158,8 @@ async function onStart(pid, input) {
     live.setWakes(pid, 0);
   }
   live.writeNotice(pid, h.ok);
-  out({ systemMessage: h.line, hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: `${h.line}\n${CONTEXT}` } });
+  const text = report(pid, h, { news: true });
+  out({ systemMessage: text, hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: `${text}\n${CONTEXT}` } });
 }
 
 // Claude Code also fires UserPromptSubmit for automatic turns (seen on 2.1.358), and those must not count as typing.
@@ -170,7 +183,11 @@ async function onPrompt(pid, input) {
   }
   const h = await settled(pid);
   const before = live.readNotice(pid);
-  if (before === h.ok) return;
+  if (before === h.ok) {
+    const news = live.takeNews().join("\n");
+    if (news) out({ systemMessage: news });
+    return;
+  }
   live.writeNotice(pid, h.ok);
   if (before === null && h.ok) return;
   out({ systemMessage: h.line, hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: h.line } });
@@ -178,7 +195,7 @@ async function onPrompt(pid, input) {
 
 async function onExpand(pid, input) {
   if (input.command_name !== "bridge") return;
-  out({ decision: "block", reason: (await settled(pid)).line });
+  out({ decision: "block", reason: report(pid, await settled(pid)) });
 }
 
 const ago = (ms) => {
@@ -250,6 +267,7 @@ async function onWait(pid, input) {
       if (live.readHold(pid)) live.setHold(pid, null);
       if (!live.claimMessage(msg.nonce)) continue; // another session won it
       live.setWakes(pid, wakes + 1);
+      live.markShown(pid, msg.channel, Number(msg.id));
       const last = wakes + 1 >= live.WAKE_LIMIT
         ? `\n(${live.WAKE_LIMIT} messages have now arrived in a row with nobody typing. Any more are held until the user types something. Tell the user.)`
         : "";

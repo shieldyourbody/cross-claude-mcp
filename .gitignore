@@ -8,3 +8,4 @@ node_modules/
 saas/
 SESSION-STATUS.md
 docs/meetings/
+__pycache__/

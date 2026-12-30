@@ -8,6 +8,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { channelAllowed, TEAM_PATTERN } from "../scope-match.mjs";
+import { ROSTER_CHANNELS, rosterNow, rosterOn } from "./roster.mjs";
 
 export const REASONS = [
   "ok", "unsigned", "malformed", "unknown_key", "bad_sig", "channel_mismatch",
@@ -248,10 +249,53 @@ export function bearerSha256(id, env = process.env, home) {
 
 // Entry shapes: "<pub>" = full trust; {pub, tier:"teammate", channels:[exact names and/or "team-*"]} = scoped.
 // Returns id -> {pub, tier, channels}. Malformed or empty-scope object entries are dropped (unknown_key).
+// People from the signed team list (roster.mjs) are added as teammates when setup.mjs switched the list on here:
+//   not in the file       -> teammate, team rooms only
+//   in it, same key       -> a local teammate entry also counts in team rooms while the list says so; full trust stays as is
+//   in it, another key    -> the local entry wins
+// Blocks (cc-bridge-keys untrust) beat everything. A damaged trusted_keys.json means nobody is trusted, list or not;
+// a damaged block file means the list is not used.
 export function loadTrusted(env = process.env, home) {
+  const { state, out, named } = loadLocalTrusted(env, home);
+  if (state === "bad") return {};
+  const blocks = loadBlocks(env, home);
+  if (blocks && rosterOn(env, home)) {
+    for (const [id, pub] of rosterNow(out, { env, home }).entries) {
+      if (!named.has(id)) out[id] = { pub, tier: "teammate", channels: [...ROSTER_CHANNELS] };
+      else if (out[id]?.tier === "teammate" && sameKey(out[id].pub, pub)) out[id].channels = [...new Set([...out[id].channels, ...ROSTER_CHANNELS])];
+    }
+  }
+  for (const b of blocks ?? []) {
+    delete out[b.id];
+    for (const [id, e] of Object.entries(out)) if (sameKey(e.pub, b.pub)) delete out[id];
+  }
+  return out;
+}
+
+export const sameKey = (a, b) => typeof a === "string" && typeof b === "string" && Buffer.from(a, "base64").equals(Buffer.from(b, "base64"));
+
+// [{id, pub}] of people blocked on this computer. No file: nobody. Null: the file is damaged.
+export const blocksPath = (env, home) => path.join(configDir(env, home), "blocked_keys.json");
+export function loadBlocks(env = process.env, home) {
+  try {
+    const v = JSON.parse(fs.readFileSync(blocksPath(env, home), "utf-8"));
+    return Array.isArray(v) && v.every((b) => b && typeof b.id === "string" && (b.pub === null || typeof b.pub === "string")) ? v : null;
+  } catch (e) {
+    return e.code === "ENOENT" ? [] : null;
+  }
+}
+export function writeBlocks(list, env = process.env, home) {
+  ensureDir(configDir(env, home));
+  writeSecret(blocksPath(env, home), `${JSON.stringify(list, null, 2)}\n`);
+}
+
+// trusted_keys.json alone. state: "ok", "missing" (there is no file) or "bad" (there is one, but it can't be used).
+// named has every id in the file, usable or not.
+export function loadLocalTrusted(env = process.env, home) {
+  const none = (state) => ({ state, out: {}, named: new Set() });
   try {
     const data = JSON.parse(fs.readFileSync(trustedPath(env, home), "utf-8"));
-    if (!data || typeof data !== "object" || Array.isArray(data)) return {};
+    if (!data || typeof data !== "object" || Array.isArray(data)) return none("bad");
     const out = {};
     for (const [k, v] of Object.entries(data)) {
       if (typeof v === "string") out[k] = { pub: v, tier: "full", channels: null };
@@ -262,9 +306,9 @@ export function loadTrusted(env = process.env, home) {
         if (channels.length > 0) out[k] = { pub: v.pub, tier: "teammate", channels };
       }
     }
-    return out;
-  } catch {
-    return {};
+    return { state: "ok", out, named: new Set(Object.keys(data)) };
+  } catch (e) {
+    return none(e.code === "ENOENT" ? "missing" : "bad");
   }
 }
 

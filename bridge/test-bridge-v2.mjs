@@ -147,8 +147,8 @@ async function runTests() {
     console.log("1. tools/list");
     const tools = await client.listTools();
     const names = tools.tools.map((t) => t.name).sort();
-    const expected = ["delivery_status", "listen_live", "peers", "send", "stop_listening", "whoami"];
-    assert(JSON.stringify(names) === JSON.stringify(expected), "tool names are exactly the six spec tools");
+    const expected = ["delivery_status", "join_room", "leave_room", "list_rooms", "listen_live", "peers", "send", "stop_listening", "who_has_seen", "whoami"];
+    assert(JSON.stringify(names) === JSON.stringify(expected), "tool names are exactly the expected ones");
 
     // 2. whoami.
     console.log("2. whoami");

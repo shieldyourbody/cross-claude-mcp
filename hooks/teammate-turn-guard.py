@@ -566,6 +566,8 @@ def denial(tool, tin, cwd=None):
         return "SendMessage"
     if "railway" in tool.lower() and any(w in tool.lower() for w in RAILWAY_TOOL_WORDS):
         return "railway deploy/config tool"
+    if tool.endswith(("__join_room", "__leave_room", "__listen_live")):
+        return "joining or leaving a room"
     if tool.endswith("__send"):
         to = str(tin.get("to") or "")
         if to.startswith("dm-") or not to.startswith("#"):

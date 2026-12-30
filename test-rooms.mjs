@@ -33,7 +33,7 @@ const post = (who, sender, channel) => call(who, "POST", "/messages", { channel,
 let proc, log;
 const start = async (extra = {}) => {
   log = "";
-  proc = spawn("node", ["server.mjs"], { cwd: HERE, env: { PATH: process.env.PATH, HOME, PORT: String(port), CROSS_CLAUDE_KEYS: KEYS, CROSS_CLAUDE_SCOPES: SCOPES, ...(PG ? { DATABASE_URL: PG } : {}), ...extra } });
+  proc = spawn("node", ["server.mjs"], { cwd: HERE, env: { PATH: process.env.PATH, ...(process.env.NODE_OPTIONS && { NODE_OPTIONS: process.env.NODE_OPTIONS }), HOME, PORT: String(port), CROSS_CLAUDE_KEYS: KEYS, CROSS_CLAUDE_SCOPES: SCOPES, ...(PG ? { DATABASE_URL: PG } : {}), ...extra } });
   for (const s of [proc.stdout, proc.stderr]) s.on("data", (d) => { log += d; });
   for (let i = 0; i < 100; i++) {
     if (/listening on port/.test(log)) return;
@@ -101,6 +101,9 @@ try {
   ok((await call("ann", "GET", "/seen/general")).status === 403, "no reading marks of other channels");
   for (const bad of [-1, 1.5, "7", 1e12, undefined]) ok((await call("ben", "POST", "/seen/team-bagby-launch", { instance_id: "ben-mac", last_id: bad })).status === 400, `last_id ${bad} is refused`);
   ok((await call("ben", "POST", "/seen/team-bagby-launch", { instance_id: "ann-pc", left: true })).status === 403, "nobody can remove a colleague");
+  const marks = [];
+  for (let i = 0; i < 301; i++) marks.push((await call("old", "POST", "/seen/team-syb", { instance_id: "old-pc", last_id: 0 })).status);
+  ok(marks.slice(0, 300).every((s) => s === 200) && marks[300] === 429, "a key that writes marks without end is stopped after 300", marks.lastIndexOf(200));
   await call("ben", "POST", "/seen/team-bagby-launch", { instance_id: "ben-mac", left: true });
   ok((await row()) === undefined, "leaving a room removes the mark");
 
@@ -167,9 +170,36 @@ try {
   const nulls = await sql("SELECT name FROM channels WHERE last_active_at IS NULL OR room_id IS NULL");
   const kept = (await sql("SELECT name FROM channels")).map((r) => r.name);
   ok(nulls.length === 0 && kept.includes("team-idle") && kept.includes("team-used"), "existing rooms start a fresh 30 days instead of being deleted", kept.join());
+
+  console.log("Kept even so");
+  await stop();
+  await sql("DELETE FROM channels WHERE name LIKE 'team-many%'");
+  await sql(`UPDATE channels SET last_active_at = ${daysAgo(31)} WHERE name = 'team-syb'`);
+  await start({ ROOM_CLEANUP: "delete", CROSS_CLAUDE_SCOPES: JSON.stringify({ "ann-pc": { channels: ["team-*"], instance_prefix: "ann" } }) });
+  ok((await sql("SELECT name FROM channels")).some((r) => r.name === "team-syb"), "#team-syb stays even if no key names it");
+  await stop();
+  Object.assign(process.env, { HOME, DATABASE_URL: PG });
+  const db = await (await import("./db.mjs")).createDB();
+  const age = () => sql(`UPDATE channels SET last_active_at = ${daysAgo(31)} WHERE name = 'team-used'`);
+  await age();
+  ok((await db.idleChannels(30)).includes("team-used"), "(a room is on the list to go)");
+  await db.sendMessage("team-used", "ann-pc", "just in time", "message", null);
+  ok(!(await db.deleteIdleChannel("team-used", 30)) && (await sql("SELECT name FROM channels")).some((r) => r.name === "team-used"), "a message that arrives before its turn keeps it");
+  if (PG) {
+    await age();
+    const c = new (await import("pg")).default.Client({ connectionString: PG });
+    await c.connect();
+    await c.query("BEGIN");
+    await c.query("UPDATE channels SET last_active_at = NOW() WHERE name = 'team-used'");
+    const going = db.deleteIdleChannel("team-used", 30);
+    await new Promise((r) => setTimeout(r, 500));
+    await c.query("COMMIT");
+    await c.end();
+    ok((await going) === false && (await sql("SELECT name FROM channels")).some((r) => r.name === "team-used"), "so does one that is being saved at that very moment");
+  }
 } finally {
   if (proc && proc.exitCode === null && proc.signalCode === null) await stop();
   rmSync(HOME, { recursive: true, force: true });
 }
 console.log(`\n${passed} passed, ${failed} failed (${PG ? "Postgres" : "SQLite"})`);
-process.exit(failed || passed < 53 ? 1 : 0);
+process.exit(failed || passed < (PG ? 58 : 57) ? 1 : 0);

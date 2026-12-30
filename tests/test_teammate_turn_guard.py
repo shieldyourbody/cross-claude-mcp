@@ -191,6 +191,34 @@ def test_bridge_send_dm_denies_and_team_channel_allows(env_setup, tmp_path):
     assert out == ""
 
 
+ROOM_RULE = 'if tool.endswith(("__join_room", "__leave_room", "__listen_live")):'
+
+
+@pytest.mark.parametrize("name", ["join_room", "leave_room", "listen_live"])
+def test_room_tools_need_a_human(env_setup, tmp_path, name):
+    tool = "mcp__cross-claude-bridge__" + name
+    tin = {"name": "bagby launch"}
+    t = tainted_transcript(env_setup, tmp_path)
+    assert is_deny(run_hook(env_setup, t, tool, tin)[0])
+    clean = write_transcript(tmp_path / "clean.jsonl", [plain("hi")])
+    assert run_hook(env_setup, clean, tool, tin)[0] == ""
+    typed = write_transcript(tmp_path / "typed.jsonl", [channel(envelope(TEAM_HDR, "hi")), assistant(), human("yes, do it")])
+    assert run_hook(env_setup, typed, tool, tin)[0] == ""
+
+    # The same call with only this rule switched off, in memory: it is this rule that refuses.
+    with open(HOOK, encoding="utf-8") as f:
+        src = f.read()
+    assert src.count(ROOM_RULE) == 1
+    r = subprocess.run([sys.executable, "-c", src.replace(ROOM_RULE, "if False:")], capture_output=True, text=True, env=env_setup["env"], timeout=60,
+                       input=json.dumps({"session_id": SID, "tool_name": tool, "tool_input": tin, "transcript_path": t}))
+    assert (r.returncode, r.stdout.strip()) == (0, "")
+
+
+def test_list_rooms_stays_allowed(env_setup, tmp_path):
+    t = tainted_transcript(env_setup, tmp_path)
+    assert run_hook(env_setup, t, "mcp__cross-claude-bridge__list_rooms", {})[0] == ""
+
+
 def test_missing_transcript_allows_with_warning(env_setup, tmp_path):
     missing = str(tmp_path / "does-not-exist.jsonl")
     out, err = run_hook(env_setup, missing, BASH, {"command": "op read x"})

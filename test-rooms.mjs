@@ -267,4 +267,4 @@ try {
   rmSync(HOME, { recursive: true, force: true });
 }
 console.log(`\n${passed} passed, ${failed} failed (${PG ? "Postgres" : "SQLite"})`);
-process.exit(failed || passed < (PG ? 58 : 57) ? 1 : 0);
+process.exit(failed || passed < (PG ? 84 : 82) ? 1 : 0);

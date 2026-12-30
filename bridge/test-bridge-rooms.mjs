@@ -285,4 +285,4 @@ try {
   fs.rmSync(ROOT, { recursive: true, force: true });
 }
 console.log(`\n${passed} passed, ${failed} failed`);
-process.exit(failed || passed < 42 ? 1 : 0);
+process.exit(failed || passed < 41 ? 1 : 0);

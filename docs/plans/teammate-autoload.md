@@ -45,13 +45,17 @@ R's own machines are unchanged. They keep courier delivery through ccx, and setu
 - A marked session can't join or leave a room until a human types. The guard refuses `join_room`, `leave_room` and `listen_live` there.
 - The list of blocked projects is checked again at every connection, for saved rooms and for the shared one. A session that may use no team room says so in its status line.
 - Every room has its own id. A new room with the name of a deleted one is not joined silently.
-- One key makes at most 5 rooms a day. There are at most 20 rooms.
+- One key makes at most 5 rooms a day. There are at most 20 rooms. Both limits also hold when many requests arrive at once.
+- A team room is only made by asking for it (`join_room`, `POST /rooms/:name`), never by writing to it. So a message can't bring a deleted room back. The server makes `team-syb` itself at start.
+- If the user leaves a room while the bridge is reconnecting, a late answer from the server doesn't put the session back in.
 - An entry in the team list is always a teammate in team rooms. The list can't say otherwise. It is refused if the signature is bad, it is older than the one here, it has expired or runs longer than 90 days, it has more than 50 people, someone is in it twice, or a key in it belongs to someone else on this computer.
 - Same id and key as a local teammate entry: that person also counts in team rooms while the list says so. Another key: the local entry wins, and the session says so. Local full trust is never changed.
 - No `trusted_keys.json`: the list works on its own. A damaged one: nobody is trusted. `cc-bridge-keys untrust` also blocks the person in the list, and only an explicit `trust` lifts that.
 - The list is used only where `setup.mjs` switched it on. It refuses R's real Claude folders, so R's machines never use it.
-- Cleanup only lists rooms unless `ROOM_CLEANUP=delete`. It never deletes `team-syb`, a room some key names exactly, or one in `CROSS_CLAUDE_HOLD_ROOMS`. More than 5 rooms in one run: it deletes none and raises an alarm. Each deletion leaves an audit row without message text, kept for a year.
-- "Shown to" is recorded only after the hook released the text. A key can only write its own names, only in its rooms, only upward, and never above the newest message. It is no proof of reading or approval.
+- Cleanup only lists rooms unless `ROOM_CLEANUP=delete`. It never deletes `team-syb`, a room some key names exactly, or one in `CROSS_CLAUDE_HOLD_ROOMS`. An entry there that is not a room name: it deletes none and raises an alarm. More than 5 rooms in one run: it deletes none and raises an alarm. Each deletion leaves an audit row without message text, kept for a year.
+- "Shown to" is recorded only after the hook released the text. A key can only write its own names, only in its rooms, and only for messages of that room. Each message is recorded by itself: one that was dropped or is still waiting is never called shown because a later one was. It is no proof of reading or approval.
+
+- Session names from other people reach Claude outside the marked message text. So they are at most 64 characters of small letters, digits and single dashes. The server refuses others, and the bridge leaves them out. Descriptions are never shown, and the server doesn't keep a teammate's.
 
 ## Tests
 ```bash

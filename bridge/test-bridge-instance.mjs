@@ -124,9 +124,9 @@ try {
   assert(c4b.id === base, `offline holder: base reused (got ${c4b.id})`);
 
   console.log("5. positive control: BRIDGE_INSTANCE (teammate fixed id) is untouched");
-  rows = [{ instance_id: "vicky-pc", status: "online", description: "[session other-9]" }];
-  const c5 = await runBridge({ BRIDGE_INSTANCE: "vicky-pc" });
-  assert(c5.id === "vicky-pc", `fixed id kept even when listed online (got ${c5.id})`);
+  rows = [{ instance_id: "ann-pc", status: "online", description: "[session other-9]" }];
+  const c5 = await runBridge({ BRIDGE_INSTANCE: "ann-pc" });
+  assert(c5.id === "ann-pc", `fixed id kept even when listed online (got ${c5.id})`);
 } catch (e) {
   console.log(`FAIL: exception ${e.message}`);
   failed++;

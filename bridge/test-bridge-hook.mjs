@@ -51,7 +51,7 @@ fs.mkdirSync(join(CLAUDE, "sessions"), { recursive: true });
 fs.writeFileSync(join(CLAUDE, "sessions", `${PID}.json`), JSON.stringify({ sessionId: SID }));
 const wired = JSON.parse(fs.readFileSync(join(WIRED, "settings.json"), "utf-8"));
 
-const me = trust.ensureIdentity("vicky-pc");
+const me = trust.ensureIdentity("ann-pc");
 const r = trust.ensureIdentity("r-box");
 const evil = trust.ensureIdentity("evil-box");
 trust.writeTrusted({ "r-box": { pub: r.pub, tier: "teammate", channels: [CH] } });
@@ -64,7 +64,7 @@ function sealed(body, { from = "r-box", instance = "r-claude", channel = CH, ts 
   return { nonce, envelope: `ccsig1:${Buffer.from(JSON.stringify({ p, s })).toString("base64url")}` };
 }
 let nextId = 100;
-const boxed = (body, o = {}) => ({ ...sealed(body, o), id: ++nextId, channel: CH, instance: "vicky-pc", serverKeyId: null });
+const boxed = (body, o = {}) => ({ ...sealed(body, o), id: ++nextId, channel: CH, instance: "ann-pc", serverKeyId: null });
 const mailFile = (n, sub = "mailbox") => join(STATE, "live", sub, `${n}.json`);
 const marker = trust.taintMarkerPath(SID);
 const clearTaint = () => fs.rmSync(marker, { recursive: true, force: true });
@@ -125,7 +125,7 @@ const URL_ = `http://127.0.0.1:${server.address().port}`;
 
 const clients = new Set();
 async function bridge() {
-  const env = { ...process.env, ...setup.bridgeEnv("vicky-pc", CH), CROSS_CLAUDE_URL: URL_ };
+  const env = { ...process.env, ...setup.bridgeEnv("ann-pc", CH), CROSS_CLAUDE_URL: URL_ };
   const c = new Client({ name: "t", version: "1" }, { capabilities: {} });
   await c.connect(new StdioClientTransport({ command: process.execPath, args: [join(HERE, "cross-claude-bridge.mjs")], cwd: ROOT, env, stderr: "ignore" }));
   clients.add(c);
@@ -134,7 +134,7 @@ async function bridge() {
   return c;
 }
 // A stand-in status for tests that need no bridge process.
-const status = (pid = PID, over = {}) => live.writeStatus(pid, { connected: true, canSend: true, instanceId: "vicky-pc", channels: [CH], refused: [], wanted: CH, ...over });
+const status = (pid = PID, over = {}) => live.writeStatus(pid, { connected: true, canSend: true, instanceId: "ann-pc", channels: [CH], refused: [], wanted: CH, ...over });
 
 try {
   console.log("1. status: never says connected unless it is");
@@ -149,7 +149,7 @@ try {
   let b = await bridge();
   await h.done;
   let o = JSON.parse(h.stdout);
-  assert(/^Cross-Claude bridge: CONNECTED as vicky-pc, listening on #team-syb/.test(o.systemMessage), `start line waits for the real connection (${o.systemMessage})`);
+  assert(/^Cross-Claude bridge: CONNECTED as ann-pc, listening on #team-syb/.test(o.systemMessage), `start line waits for the real connection (${o.systemMessage})`);
   assert(/ListAgents/.test(o.hookSpecificOutput.additionalContext), "Claude is told the built-in session list is not the bridge");
   h = hook("prompt");
   await h.done;

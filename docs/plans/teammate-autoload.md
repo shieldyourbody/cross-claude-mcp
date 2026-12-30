@@ -1,10 +1,10 @@
 # Teammate bridge: loads by itself, says if it is connected (bridge v0.7.0)
 
-Asked for by R on 2026-12-29, after the Dec 28 call with Vicky. Teammate setup is in `docs/teammate-onboarding.md`.
+Asked for by R on 2026-12-29, after the Dec 28 call with Ann. Teammate setup is in `docs/teammate-onboarding.md`.
 
 ## What failed on Dec 28
 1. The bridge only loaded with `--mcp-config ... --dangerously-load-development-channels ...`.
-2. Vicky's Claude answered "is it connected" from its built-in session list (ListAgents), which only covers one computer.
+2. Ann's Claude answered "is it connected" from its built-in session list (ListAgents), which only covers one computer.
 3. Nothing on screen said the bridge was missing.
 4. With the bridge loaded, R's reply (#5794) was still lost. Delivery used Channels, which need the organization policy, and a Claude behind a local proxy does not fetch it.
 5. There was no way to read a missed message.
@@ -49,4 +49,4 @@ On R's machines the first one has to be run by R: the enforcement-layer guard re
 - VERIFIED: a message that lands mid-turn is stored as an attachment with origin `task-notification` (studio transcript, same version).
 - VERIFIED: UserPromptSubmit fires for automatic wake-ups, with a prompt starting `<task-notification>` (same run).
 - VERIFIED: a UserPromptExpansion block prints its reason without a model turn (same run).
-- ASSUMED: the same behavior on Windows. Risk: Vicky sees no line or no wake-up. Check it on Vicky's PC before calling it done there.
+- ASSUMED: the same behavior on Windows. Risk: Ann sees no line or no wake-up. Check it on Ann's PC before calling it done there.

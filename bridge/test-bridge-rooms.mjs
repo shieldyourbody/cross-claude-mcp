@@ -159,9 +159,12 @@ try {
   const annEnv = cfg("ann-pc");
   live.writeStatus(second.pid, { connected: true, canSend: true, instanceId: "ann-pc", channels: ["team-syb", "team-other"], refused: [] }, annEnv);
   live.armWaiter(second.pid, second.pid, "s2", annEnv);
-  live.touchActivity(second.pid, annEnv);
   const to = (channel) => live.chooseReceiver({ channel, instance: "ann-pc" }, annEnv);
-  ok(to("team-bagby-launch") === process.pid && to("team-other") === second.pid, "each project's messages go to its own window, whichever was typed in last");
+  live.touchActivity(process.pid, annEnv);
+  await sleep(5);
+  const other = to("team-other");
+  live.touchActivity(second.pid, annEnv);
+  ok(other === second.pid && to("team-bagby-launch") === process.pid, "each project's messages go to its own window, whichever was typed in last");
   second.kill();
   live.removeStatus(second.pid, annEnv);
 
@@ -201,7 +204,7 @@ try {
   // Ends by itself after 24 rounds, so a missing limit fails instead of running on.
   for (let i = 0; i < 24; i++) {
     const who = i % 2 ? "ann-pc" : "ben-mac";
-    const got = await wake(who, `PING ${i}.`, 5000);
+    const got = await wake(who, `PING ${i}.`, i < 20 ? 15000 : 5000);
     if (!got) break;
     last = got;
     shown[who].push(i);

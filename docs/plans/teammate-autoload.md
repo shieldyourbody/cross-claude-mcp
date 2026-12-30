@@ -1,4 +1,4 @@
-# Teammate bridge: loads by itself, says if it is connected (bridge v0.7.0)
+# Teammate bridge: loads by itself, says if it is connected (bridge v0.8.0)
 
 Asked for by R on 2026-12-29, after the Dec 28 call with Ann. Teammate setup is in `docs/teammate-onboarding.md`.
 
@@ -20,6 +20,11 @@ Asked for by R on 2026-12-29, after the Dec 28 call with Ann. Teammate setup is 
 | Missed messages | The last seen id is saved per computer, so the next start catches up. `read_messages` looks back |
 | Several windows | One session gets each message: last to post on the channel, else last typed in. Another may take it after 10 minutes |
 
+| Rooms | `join_room` makes or joins a `team-*` room when the user asks. The room and its id are saved per project folder (hash of the full real path) in the bridge's state folder, never in the project |
+| Team list | `roster.mjs`: colleagues' public keys in a list signed by one key that signs nothing else. The server only stores it (`CROSS_CLAUDE_ROSTER`) |
+| Seen notice | The hook records what it showed, the bridge reports it, and `send` or `who_has_seen` tells the sender |
+| Cleanup | Once a day the server deletes team rooms without a message for 30 days |
+
 R's own machines are unchanged. They keep courier delivery through ccx, and setup.mjs refuses R's real Claude folders.
 
 ## Safety (security-guard conditions, 2026-12-29)
@@ -36,12 +41,28 @@ R's own machines are unchanged. They keep courier delivery through ccx, and setu
 - The fence id is drawn by the receiver. It used to come from the envelope nonce, which the sender picks.
 - `claude -p` runs never take messages.
 
+## Rooms, team list, cleanup, seen notices (security-guard conditions, 2026-12-30)
+- A marked session can't join or leave a room until a human types. The guard refuses `join_room`, `leave_room` and `listen_live` there.
+- The list of blocked projects is checked again at every connection, for saved rooms and for the shared one. A session that may use no team room says so in its status line.
+- Every room has its own id. A new room with the name of a deleted one is not joined silently.
+- One key makes at most 5 rooms a day. There are at most 20 rooms.
+- An entry in the team list is always a teammate in team rooms. The list can't say otherwise. It is refused if the signature is bad, it is older than the one here, it has expired or runs longer than 90 days, it has more than 50 people, someone is in it twice, or a key in it belongs to someone else on this computer.
+- Same id and key as a local teammate entry: that person also counts in team rooms while the list says so. Another key: the local entry wins, and the session says so. Local full trust is never changed.
+- No `trusted_keys.json`: the list works on its own. A damaged one: nobody is trusted. `cc-bridge-keys untrust` also blocks the person in the list, and only an explicit `trust` lifts that.
+- The list is used only where `setup.mjs` switched it on. It refuses R's real Claude folders, so R's machines never use it.
+- Cleanup only lists rooms unless `ROOM_CLEANUP=delete`. It never deletes `team-syb`, a room some key names exactly, or one in `CROSS_CLAUDE_HOLD_ROOMS`. More than 5 rooms in one run: it deletes none and raises an alarm. Each deletion leaves an audit row without message text, kept for a year.
+- "Shown to" is recorded only after the hook released the text. A key can only write its own names, only in its rooms, only upward, and never above the newest message. It is no proof of reading or approval.
+
 ## Tests
 ```bash
+node test-rooms.mjs                  # also with TEST_DATABASE_URL set to a throwaway Postgres
+node bridge/test-roster.mjs
+node bridge/test-bridge-seen.mjs
+node bridge/test-bridge-rooms.mjs
 node bridge/test-bridge-hook.mjs
 python3 -m pytest -q tests/test_teammate_turn_guard.py
 ```
-On R's machines the first one has to be run by R: the enforcement-layer guard refuses it from a Claude session.
+On R's machines `test-bridge-hook.mjs` has to be run by R: the enforcement-layer guard refuses it from a Claude session.
 
 ## Premise Check
 - VERIFIED: `asyncRewake` exit 2 wakes an idle session under a plain `claude` start in auto mode, twice in a row (studio, CC 2.1.358, 2026-12-29).

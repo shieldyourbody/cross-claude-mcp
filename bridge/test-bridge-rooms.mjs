@@ -3,6 +3,7 @@
 // The guard runs in place, wired by the checked-in fixture folder. Nothing in the repo is written or copied.
 import crypto from "crypto";
 import fs from "fs";
+import http from "http";
 import net from "net";
 import os from "os";
 import path from "path";
@@ -72,11 +73,11 @@ const halt = () => new Promise((r) => { server.once("exit", r); server.kill("SIG
 const envOf = (n) => ({ ...BASE, HOME: home[n], CLAUDE_CONFIG_DIR: WIRED, ...cfg(n) });
 
 const clients = new Set(), hooks = new Set();
-const open = async (n, dir, wait = true) => {
+const open = async (n, dir, wait = true, extra = {}) => {
   const c = new Client({ name: "t", version: "1" }, { capabilities: {} });
   await c.connect(new StdioClientTransport({
     command: "node", args: ["--import", LOADER, path.join(REPO, "bridge", "cross-claude-bridge.mjs")], cwd: path.join(home[n], dir), stderr: "ignore",
-    env: { ...envOf(n), CROSS_CLAUDE_URL: `http://127.0.0.1:${port}`, BRIDGE_IDENTITY: n, BRIDGE_INSTANCE: n, BRIDGE_CHANNEL: "team-syb", BRIDGE_NO_INBOX: "1", BRIDGE_DELIVERY: "hook", BRIDGE_SEEN_WAIT_MS: "1" },
+    env: { ...envOf(n), CROSS_CLAUDE_URL: `http://127.0.0.1:${port}`, BRIDGE_IDENTITY: n, BRIDGE_INSTANCE: n, BRIDGE_CHANNEL: "team-syb", BRIDGE_NO_INBOX: "1", BRIDGE_DELIVERY: "hook", BRIDGE_SEEN_WAIT_MS: "1", ...extra },
   }));
   clients.add(c);
   const call = async (name, args = {}) => (await c.callTool({ name, arguments: args })).content[0].text;
@@ -225,6 +226,19 @@ try {
   await until(async () => !(await online()));
   await serve("");
   ok((await until(online, 45000)) && t.loadTrusted(cfg("ann-pc"))["ben-mac"], "a server without a list changes nothing: the last one stays in use");
+  await ann.close();
+  // The same server, except that asking for the list never gets an answer.
+  const deaf = http.createServer((q, a) => {
+    if (q.url === "/api/roster") return;
+    q.pipe(http.request({ host: "127.0.0.1", port, path: q.url, method: q.method, headers: q.headers }, (r) => { a.writeHead(r.statusCode, r.headers); r.pipe(a); }).on("error", () => a.destroy()));
+  });
+  await new Promise((r) => deaf.listen(0, "127.0.0.1", r));
+  ann = await open("ann-pc", "launch", false, { CROSS_CLAUDE_URL: `http://127.0.0.1:${deaf.address().port}`, BRIDGE_API_TIMEOUT_MS: "1500" });
+  ok((await until(online, 12000)) && t.loadTrusted(cfg("ann-pc"))["ben-mac"], "a server that never answers about the list doesn't keep the bridge from connecting");
+  await ann.close();
+  deaf.closeAllConnections();
+  deaf.close();
+  ann = await open("ann-pc", "launch");
   await halt();
   await serve(roster(2, ["ann-pc"]));
   ok(await until(async () => !t.loadTrusted(cfg("ann-pc"))["ben-mac"], 45000), "a new list reaches a running session when it reconnects");
@@ -238,4 +252,4 @@ try {
   fs.rmSync(ROOT, { recursive: true, force: true });
 }
 console.log(`\n${passed} passed, ${failed} failed`);
-process.exit(failed || passed < 34 ? 1 : 0);
+process.exit(failed || passed < 35 ? 1 : 0);

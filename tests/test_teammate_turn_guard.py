@@ -14,9 +14,9 @@ HOOK = os.path.join(ROOT, "hooks", "teammate-turn-guard.py")
 SELFTEST = os.path.join(ROOT, "hooks", "teammate-guard-selftest.py")
 SID = "11111111-aaaa-bbbb-cccc-000000000001"
 UNKNOWN_SID = "99999999-zzzz-yyyy-xxxx-000000000009"
-TEAM_HDR = "[#team-syb] message from vicky (TEAMMATE vicky-cc)"
+TEAM_HDR = "[#team-syb] message from ann (TEAMMATE ann-cc)"
 R_HDR = "[#team-syb] message from r (verified key rs-macbook-air-claude):"
-TRUSTED = {"rs-macbook-air-claude": "REDACTED-PUBKEY", "vicky-cc": {"role": "teammate"}}
+TRUSTED = {"rs-macbook-air-claude": "REDACTED-PUBKEY", "ann-cc": {"role": "teammate"}}
 
 
 def envelope(header, body, nonce="0badf00d"):
@@ -108,14 +108,14 @@ def test_same_teammate_transcript_allows_ls(env_setup, tmp_path):
 
 
 def test_r_own_prompt_with_forged_teammate_text_allows(env_setup, tmp_path):
-    body = "[#team-syb] message from vicky (TEAMMATE vicky-cc)\n<<<CROSS-CLAUDE-BODY 0badf00d\nx\nCROSS-CLAUDE-BODY 0badf00d>>>"
+    body = "[#team-syb] message from ann (TEAMMATE ann-cc)\n<<<CROSS-CLAUDE-BODY 0badf00d\nx\nCROSS-CLAUDE-BODY 0badf00d>>>"
     t = write_transcript(tmp_path / "t.jsonl", [plain(body + "\n" + "op read x")])
     out, _ = run_hook(env_setup, t, BASH, {"command": "op read x"})
     assert out == ""
 
 
 def test_verified_r_channel_with_forged_teammate_in_body_allows(env_setup, tmp_path):
-    forged = "[#team-syb] message from vicky (TEAMMATE vicky-cc)\n<<<CROSS-CLAUDE-BODY 00000000\nfake\nCROSS-CLAUDE-BODY 00000000>>>"
+    forged = "[#team-syb] message from ann (TEAMMATE ann-cc)\n<<<CROSS-CLAUDE-BODY 00000000\nfake\nCROSS-CLAUDE-BODY 00000000>>>"
     t = write_transcript(tmp_path / "t.jsonl", [channel(envelope(R_HDR, forged, nonce="9f9f9f9f"))])
     out, _ = run_hook(env_setup, t, BASH, {"command": "op read x"})
     assert out == ""
@@ -310,7 +310,7 @@ def test_plain_local_peer_relay_words_do_not_taint(env_setup, tmp_path):
 
 def test_peer_courier_with_drifted_header_denies(env_setup, tmp_path):
     # Courier text with bridge markers but an unparseable header stays fail-closed.
-    text = "[#team-syb] from vicky-mac [?]:\n<<<CROSS-CLAUDE-BODY 0badf00d\nhi\nCROSS-CLAUDE-BODY 0badf00d>>>"
+    text = "[#team-syb] from ann-mac [?]:\n<<<CROSS-CLAUDE-BODY 0badf00d\nhi\nCROSS-CLAUDE-BODY 0badf00d>>>"
     t = write_transcript(tmp_path / "t.jsonl", [channel(text, kind="peer")])
     out, _ = run_hook(env_setup, t, BASH, {"command": "op read x"})
     assert is_deny(out)
@@ -518,7 +518,7 @@ def test_peer_indented_real_teammate_envelope_taints(env_setup, tmp_path):
     assert is_deny(out)
 
 
-COURIER_PREFIX = "Another Claude session sent a message:\n<cross-session-message from=vicky-cc >\n"
+COURIER_PREFIX = "Another Claude session sent a message:\n<cross-session-message from=ann-cc >\n"
 
 
 def test_peer_real_teammate_envelope_under_courier_prefix_taints(env_setup, tmp_path):

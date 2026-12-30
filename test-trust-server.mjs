@@ -385,7 +385,7 @@ const main = async () => {
     passed += h3.passed ? 1 : 0;
     failed += h3.passed ? 0 : 1;
 
-    // Scenario SCOPE (Gate 6). TOK_B: object scope, instance_prefix "vicky", with a dm-x entry and a non-team wildcard
+    // Scenario SCOPE (Gate 6). TOK_B: object scope, instance_prefix "ann", with a dm-x entry and a non-team wildcard
     // ("x-*") that are dropped, plus the "team-*" room grant (SG 2026-11-17). TOK_C: array scope, exact team-syb only
     // (no register, no send, no team-* grant). TOK_A: unscoped.
     await stopServer(serverProc);
@@ -393,7 +393,7 @@ const main = async () => {
     const scopeEnv = {
       ...mainEnv,
       CROSS_CLAUDE_SCOPES: JSON.stringify({
-        "host-b": { channels: ["team-syb", "dm-x", "x-*", "team-*"], instance_prefix: "vicky" },
+        "host-b": { channels: ["team-syb", "dm-x", "x-*", "team-*"], instance_prefix: "ann" },
         "host-c": ["team-syb"]
       })
     };
@@ -406,7 +406,7 @@ const main = async () => {
     const generalRes = await req('POST', '/api/messages', { token: TOK_A, body: { channel: "general", sender: "gen-inst", content: "general-parent" } });
     const generalId = generalRes.json?.id;
     await req('POST', '/api/register', { token: TOK_A, body: { instance_id: "gen-inst" } });
-    const teamRes = await req('POST', '/api/messages', { token: TOK_B, body: { channel: "team-syb", sender: "vicky-one", content: "team-hello" } });
+    const teamRes = await req('POST', '/api/messages', { token: TOK_B, body: { channel: "team-syb", sender: "ann-one", content: "team-hello" } });
 
     // Streams report status only (SSE body never ends), so read the status then abort.
     const streamStatus = async (path, token) => {
@@ -422,7 +422,7 @@ const main = async () => {
 
     const scopedDenies = [
       ['s1. scoped GET /api/messages/dm-x: 403', await req('GET', '/api/messages/dm-x?limit=5', { token: TOK_B }), 403],
-      ['s2. scoped POST /api/messages to general: 403', await req('POST', '/api/messages', { token: TOK_B, body: { channel: "general", sender: "vicky-one", content: "x" } }), 403],
+      ['s2. scoped POST /api/messages to general: 403', await req('POST', '/api/messages', { token: TOK_B, body: { channel: "general", sender: "ann-one", content: "x" } }), 403],
       ['s3. scoped GET /api/data: 403', await req('GET', '/api/data', { token: TOK_B }), 403],
       ['s4. scoped POST /api/data: 403', await req('POST', '/api/data', { token: TOK_B, body: { key: "k", content: "c", sender: "v" } }), 403],
       ['s5. scoped POST /api/channels: 403', await req('POST', '/api/channels', { token: TOK_B, body: { name: "team-new" } }), 403],
@@ -430,8 +430,8 @@ const main = async () => {
       ['s7. scoped GET replies of a dm-x message via team-syb path: 403', await req('GET', `/api/messages/team-syb/${dmRes.json?.id}/replies`, { token: TOK_B }), 403],
       ['s8. scoped GET replies of a general message via team-syb path: 403', await req('GET', `/api/messages/team-syb/${generalId}/replies`, { token: TOK_B }), 403],
       ['s9. scoped POST /api/messages sender not bound to prefix: 403', await req('POST', '/api/messages', { token: TOK_B, body: { channel: "team-syb", sender: "other-one", content: "x" } }), 403],
-      ['s10. array-scope key POST /api/register: 403', await req('POST', '/api/register', { token: TOK_C, body: { instance_id: "vicky-two" } }), 403],
-      ['s11. array-scope key POST /api/messages (no prefix, so no sender bound): 403', await req('POST', '/api/messages', { token: TOK_C, body: { channel: "team-syb", sender: "vicky-two", content: "x" } }), 403],
+      ['s10. array-scope key POST /api/register: 403', await req('POST', '/api/register', { token: TOK_C, body: { instance_id: "ann-two" } }), 403],
+      ['s11. array-scope key POST /api/messages (no prefix, so no sender bound): 403', await req('POST', '/api/messages', { token: TOK_C, body: { channel: "team-syb", sender: "ann-two", content: "x" } }), 403],
       ['s12. scoped POST /api/register with a non-prefix name: 403', await req('POST', '/api/register', { token: TOK_B, body: { instance_id: "other-one" } }), 403],
     ];
     for (const [label, r, want] of scopedDenies) {
@@ -496,7 +496,7 @@ const main = async () => {
     passed += s13.passed ? 1 : 0;
     failed += s13.passed ? 0 : 1;
 
-    const r1 = await req('POST', '/api/register', { token: TOK_B, body: { instance_id: "vicky-one" } });
+    const r1 = await req('POST', '/api/register', { token: TOK_B, body: { instance_id: "ann-one" } });
     const r1t = assert(r1.status === 200, 'R1. scoped POST /api/register with prefix name: 200');
     passed += r1t.passed ? 1 : 0;
     failed += r1t.passed ? 0 : 1;
@@ -523,7 +523,7 @@ const main = async () => {
 
     const i1Res = await req('GET', '/api/instances', { token: TOK_B });
     const i1Names = (i1Res.json?.instances || []).map((i) => i.instance_id);
-    const i1 = assert(i1Res.status === 200 && i1Names.includes("vicky-one") && !i1Names.includes("gen-inst"), 'I1. scoped /instances shows team poster, hides general-only instance');
+    const i1 = assert(i1Res.status === 200 && i1Names.includes("ann-one") && !i1Names.includes("gen-inst"), 'I1. scoped /instances shows team poster, hides general-only instance');
     passed += i1.passed ? 1 : 0;
     failed += i1.passed ? 0 : 1;
 
@@ -532,7 +532,7 @@ const main = async () => {
     passed += s18.passed ? 1 : 0;
     failed += s18.passed ? 0 : 1;
 
-    const sz = await req('POST', '/api/messages', { token: TOK_B, body: { channel: "team-syb", sender: "vicky-one", content: "x".repeat(70000) } });
+    const sz = await req('POST', '/api/messages', { token: TOK_B, body: { channel: "team-syb", sender: "ann-one", content: "x".repeat(70000) } });
     const sz1 = assert(sz.status === 413 && sz.json?.error === "payload_too_large", 'SZ. scoped POST over 64 KB: 413');
     passed += sz1.passed ? 1 : 0;
     failed += sz1.passed ? 0 : 1;
@@ -541,7 +541,7 @@ const main = async () => {
     const rateStatuses = [];
     let rateLast = null;
     for (let i = 0; i < 30; i += 1) {
-      rateLast = await req('POST', '/api/messages', { token: TOK_B, body: { channel: "team-syb", sender: "vicky-one", content: `burst-${i}` } });
+      rateLast = await req('POST', '/api/messages', { token: TOK_B, body: { channel: "team-syb", sender: "ann-one", content: `burst-${i}` } });
       rateStatuses.push(rateLast.status);
     }
     const rl = assert(rateStatuses.slice(0, 29).every((x) => x === 200) && rateStatuses[29] === 429 && rateLast?.json?.error === "rate_limited", 'RL. scoped sends: 30th within window refused 429 rate_limited');

@@ -87,9 +87,9 @@ async function main() {
   mkdirSync(CFG_DIR, { recursive: true });
   mkdirSync(STATE_DIR, { recursive: true });
   const me = ensureIdentity("me-box", { env: ENV, home: TEMP_HOME });
-  const vicky = ensureIdentity("vicky-mac-claude", { env: ENV, home: TEMP_HOME });
+  const ann = ensureIdentity("ann-mac-claude", { env: ENV, home: TEMP_HOME });
   writeTrusted(
-    { "me-box": me.pub, "vicky-mac-claude": { pub: vicky.pub, tier: "teammate", channels: ["team-syb"] } },
+    { "me-box": me.pub, "ann-mac-claude": { pub: ann.pub, tier: "teammate", channels: ["team-syb"] } },
     ENV,
     TEMP_HOME
   );

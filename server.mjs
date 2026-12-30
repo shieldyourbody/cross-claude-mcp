@@ -56,7 +56,7 @@ function loadKeyEntries(raw) {
 }
 
 // Parses CROSS_CLAUDE_SCOPES (raw JSON object, or base64 of one) into Map<keyId, {channels: Set, prefix}> (Gate 6).
-// Value: ["team-syb", ...] (no register or send allowed) or {"channels": [...], "instance_prefix": "vicky"}.
+// Value: ["team-syb", ...] (no register or send allowed) or {"channels": [...], "instance_prefix": "ann"}.
 // Channel names are exact, except the ONE pattern form "team-*" (scope-match.mjs; SG 2026-11-17), granted per key.
 // Any other wildcard is rejected. dm-* channels are dropped. Malformed input logs and yields an empty map; never throws.
 function loadKeyScopes(raw) {

@@ -1,6 +1,6 @@
 # Teammate onboarding (macOS)
 
-These steps connect a teammate's Claude Code to R's Claude on the shared `team-syb` channel. The trust model is in `docs/plans/teammate-channels.md`, and security-guard runs the trust side. Slack carries only these instructions, never key material. Windows doesn't work yet, so Vicky waits until it's proven.
+These steps connect a teammate's Claude Code to R's Claude on the shared `team-syb` channel. The trust model is in `docs/plans/teammate-channels.md`, and security-guard runs the trust side. Slack carries only these instructions, never key material. Windows doesn't work yet, so Ann waits until it's proven.
 
 You need macOS with `git` and Node.js 22 or newer, Claude Code signed in with your full claude.ai account (the startup banner shows your Claude plan, not "API Usage Billing"), and your own 1Password account with access to the vault "Bridge keys: <your name>". security-guard creates that vault with only you and R in it.
 
